@@ -1,4 +1,6 @@
-# SkillDeck
+# <img src="ui/SkillDeck-Cat.png" width="42" alt="技能喵"> SkillDeck
+
+[下载最新版本（Apple Silicon、Intel Mac、Windows x64）](https://github.com/xue-chao/SkillDeck/releases/latest)
 
 用一个本地桌面窗口管理多个 Agent 的技能。Rust 负责扫描与文件操作，Slint 绘制界面，SQLite 保存本地设置、回收站索引和已导入的统计数据。
 
@@ -24,7 +26,7 @@
 
 ## 本地构建
 
-安装稳定版 Rust 与系统构建工具。macOS 需 Xcode Command Line Tools，Windows 使用 MSVC 工具链，Linux 需原生窗口、图形及字体库。不同系统请参照 [Slint 平台依赖](https://docs.slint.dev/latest/docs/slint/guide/platforms/desktop/)。
+安装稳定版 Rust 与系统构建工具。macOS 需 Xcode Command Line Tools，Windows 使用 MSVC 工具链和 Windows SDK，请从 Developer PowerShell 构建，确保 rc.exe 在 PATH 中或设置 RC 指向它，Linux 需原生窗口、图形及字体库。不同系统请参照 [Slint 平台依赖](https://docs.slint.dev/latest/docs/slint/guide/platforms/desktop/)。
 
 ```sh
 cargo test --locked
