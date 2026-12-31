@@ -1,0 +1,21 @@
+name: SkillDeck macOS standalone packages
+on:
+  push:
+    branches: [package-macos-020]
+permissions:
+  contents: write
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: sha256sum -c SHA256SUMS-macOS.txt
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload v0.2.0 *-Apple-* *-Intel-* SHA256SUMS-macOS.txt
+          gh release view v0.2.0 --json assets -q '.assets[].name' | grep -Fx SkillDeck-0.2.0-Windows-x64.zip
+          gh release edit v0.2.0 --notes-file notes.md

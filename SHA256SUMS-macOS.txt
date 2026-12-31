@@ -1,0 +1,4 @@
+327fe8f9147bfc0707c6be0e18d2162d720cc4ff807daca9cf284d85d3ea1b25  SkillDeck-0.2.0-macOS-Apple-Silicon-arm64.dmg
+95ba4ae844621e8d4989780066b6ad4535ddc4d05ad4ff7a083bd0c2385accae  SkillDeck-0.2.0-macOS-Apple-Silicon-arm64.zip
+57d474377419caf1dbad70800820d19fffc6397f59d6fee3caefc43981ebc71f  SkillDeck-0.2.0-macOS-Intel-x64.dmg
+654a10e160dfdd3caa5a6d6958a4a1cfe2d6101e25345ebe40c269f634401d96  SkillDeck-0.2.0-macOS-Intel-x64.zip
