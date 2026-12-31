@@ -1,6 +1,6 @@
 [package]
 name = "skilldeck"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "Local desktop manager for Agent Skills"
 
