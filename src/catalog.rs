@@ -113,10 +113,15 @@ fn doubao_dirs(home: &Path, suffix: &str) -> Vec<PathBuf> {
                 if dir.is_dir() {
                     found.push(dir);
                 }
-                if depth < 2 && let Ok(children) = fs::read_dir(profile) {
-                    next.extend(children.flatten()
-                        .filter(|d| d.file_type().is_ok_and(|t| t.is_dir()))
-                        .map(|d| d.path()));
+                if depth < 2
+                    && let Ok(children) = fs::read_dir(profile)
+                {
+                    next.extend(
+                        children
+                            .flatten()
+                            .filter(|d| d.file_type().is_ok_and(|t| t.is_dir()))
+                            .map(|d| d.path()),
+                    );
                 }
             }
             profiles = next;
@@ -144,12 +149,18 @@ pub fn scan(home: &Path, extra: &[(String, PathBuf)]) -> Catalog {
                 roots.extend(profiles.into_iter().map(|dir| (name, dir)));
                 continue;
             }
-            if let Some((_, dir)) = extra.iter().find(|(n, _)| n == DOUBAO) {
+        }
+        let default_dir = home.join(path);
+        if !default_dir.is_dir() {
+            if let Some((_, dir)) = extra
+                .iter()
+                .find(|(n, dir)| n == name && home.join(dir).is_dir())
+            {
                 roots.push((name, home.join(dir)));
                 continue;
             }
         }
-        roots.push((name, home.join(path)));
+        roots.push((name, default_dir));
     }
     for &(name, path) in OPTIONAL {
         let dir = home.join(path);
@@ -157,7 +168,11 @@ pub fn scan(home: &Path, extra: &[(String, PathBuf)]) -> Catalog {
             roots.push((name, dir));
         }
     }
-    roots.extend(extra.iter().map(|(name, dir)| (name.as_str(), home.join(dir))));
+    roots.extend(
+        extra
+            .iter()
+            .map(|(name, dir)| (name.as_str(), home.join(dir))),
+    );
 
     let mut files = HashMap::new();
     for (name, dir) in roots {
@@ -196,7 +211,9 @@ pub fn scan(home: &Path, extra: &[(String, PathBuf)]) -> Catalog {
             let path = match installed.canonicalize() {
                 Ok(path) => path,
                 Err(e) => {
-                    catalog.warnings.push(format!("{}：{e}", installed.display()));
+                    catalog
+                        .warnings
+                        .push(format!("{}：{e}", installed.display()));
                     continue;
                 }
             };
@@ -238,9 +255,19 @@ mod tests {
         skill(&home.path().join(".qwenworkcn/skills"), "repeat");
         let catalog = scan(home.path(), &[("alias".into(), codex)]);
         assert_eq!(catalog.entries.len(), 2);
-        assert!(catalog.entries.iter().all(|s| s.name == "repeat" && s.refs.len() == 1));
+        assert!(
+            catalog
+                .entries
+                .iter()
+                .all(|s| s.name == "repeat" && s.refs.len() == 1)
+        );
         assert_ne!(catalog.entries[0].path, catalog.entries[1].path);
-        assert!(catalog.sources.iter().any(|s| s.name == "WorkBuddy" && s.count == 0));
+        assert!(
+            catalog
+                .sources
+                .iter()
+                .any(|s| s.name == "WorkBuddy" && s.count == 0)
+        );
         assert!(catalog.warnings.is_empty());
     }
 
@@ -286,7 +313,10 @@ mod tests {
             "AppData/Roaming/DoubaoWork",
         ] {
             let home = tempfile::tempdir().unwrap();
-            let dir = home.path().join(profile).join(".doubaowork/agent_mode/workspace/.user_skills");
+            let dir = home
+                .path()
+                .join(profile)
+                .join(".doubaowork/agent_mode/workspace/.user_skills");
             skill(&dir, "slides");
             let catalog = scan(home.path(), &[]);
             assert_eq!(catalog.entries.len(), 1);
