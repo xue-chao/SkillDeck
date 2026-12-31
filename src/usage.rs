@@ -14,6 +14,7 @@ use std::{
 #[derive(Debug, Clone, Default)]
 pub struct Stat {
     pub calls: u64,
+    pub modes: [u64; 3],
     pub sessions: u64,
     pub hits: u64,
     pub last: i64,

@@ -1,7 +1,7 @@
 use slint::Image;
 use std::fmt::Write as _;
 
-fn svg(w: u32, h: u32, body: &str) -> Image {
+pub fn svg(w: u32, h: u32, body: &str) -> Image {
     Image::load_from_svg_data(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">{body}</svg>"#).as_bytes()).unwrap_or_default()
 }
 

@@ -1,11 +1,11 @@
 use super::*;
 use std::cmp::Reverse;
 pub const SORTS: [&str; 6] = [
-    "调用次数 ↓",
-    "调用次数 ↑",
-    "召回率 ↓",
-    "召回率 ↑",
-    "最近调用",
+    "估算请求 ↓",
+    "估算请求 ↑",
+    "覆盖率 ↓",
+    "覆盖率 ↑",
+    "最近记录",
     "名称 A-Z",
 ];
 const PAGE: usize = 18;
@@ -18,7 +18,7 @@ fn tint(i: usize) -> slint::Color {
 }
 pub fn recent(t: i64) -> String {
     if t == 0 {
-        return "未调用".into();
+        return "无记录".into();
     }
     let minutes = (Local::now().timestamp() - t).max(0) / 60;
     match minutes {
@@ -56,6 +56,20 @@ fn matches(name: &str, query: &str) -> bool {
     name.to_lowercase().contains(query) || alias.contains(query)
 }
 impl Desktop {
+    pub(super) fn sorts(&self) -> [&'static str; 6] {
+        if self.prefs.native {
+            [
+                "触发轮次 ↓",
+                "触发轮次 ↑",
+                "会话数 ↓",
+                "会话数 ↑",
+                "最近触发",
+                "名称 A-Z",
+            ]
+        } else {
+            SORTS
+        }
+    }
     fn side(&self, ui: &AppWindow) {
         let menus = [
             ("技能库", "◇", self.cat.entries.len()),
@@ -66,6 +80,7 @@ impl Desktop {
                 self.cat.sources.iter().filter(|s| s.dir.is_dir()).count(),
             ),
             ("回收站", "♲", self.history.len()),
+            ("关系图谱", "⌘", 0),
         ];
         ui.set_menus(model(
             menus
@@ -125,10 +140,12 @@ impl Desktop {
                 View::Analysis => "使用分析",
                 View::Sources => "来源管理",
                 View::Trash => "回收站",
+                View::Map => "关系图谱",
             }
             .into(),
         );
-        ui.set_sort(SORTS[self.sort].into());
+        ui.set_native_mode(self.prefs.native);
+        ui.set_sort(self.sorts()[self.sort].into());
         ui.set_span(format!("近 {} 天", self.days).into());
         ui.set_status(if self.importing {
             "正在后台同步本地统计…".into()
@@ -137,6 +154,10 @@ impl Desktop {
         });
         let query = ui.get_query().to_lowercase();
         let q = query.trim();
+        if self.view == View::Map {
+            self.topology(ui, q);
+            return;
+        }
         let (tabs, items) = match self.view {
             View::Sources => {
                 let mut counts = [0; 3];
@@ -242,7 +263,8 @@ impl Desktop {
             } else {
                 e.refs[0].0
             };
-            if !e.name.to_lowercase().contains(q)
+            if !self.tags[id].contains(q)
+                && !e.name.to_lowercase().contains(q)
                 && !e.refs.iter().any(|(i, p)| {
                     matches(&self.cat.sources[*i].name, q)
                         || p.parent()
@@ -282,7 +304,9 @@ impl Desktop {
             if !flags[self.tab] {
                 continue;
             }
-            let ratio = st.map(|s| s.hits as f64 / s.sessions as f64);
+            let ratio = st
+                .filter(|_| !self.prefs.native)
+                .map(|s| s.hits as f64 / s.sessions as f64);
             let agent = &self.cat.sources[source].name;
             let more = e.refs.len() - 1;
             let row = SkillRow {
@@ -298,13 +322,18 @@ impl Desktop {
                 mark: ["</>", "$_", "✧", "{}", "◇", "✎", "⌘"][id % 7].into(),
                 tint: tint(id),
                 calls: st.map_or_else(|| "—".into(), |s| s.calls.to_string().into()),
-                rate: ratio.map_or_else(|| "—".into(), |v| format!("{:.1}%", 100. * v).into()),
+                rate: if self.prefs.native {
+                    st.map_or_else(|| "—".into(), |s| s.sessions.to_string().into())
+                } else {
+                    ratio.map_or_else(|| "—".into(), |v| format!("{:.1}%", 100. * v).into())
+                },
                 ratio: ratio.unwrap_or_default() as f32,
                 trend: Image::default(),
                 recent: st.map_or_else(|| "未知".into(), |s| recent(s.last).into()),
             };
             let score = st.map_or(0, |s| match self.sort {
                 0 | 1 => s.calls,
+                2 | 3 if self.prefs.native => s.sessions,
                 2 | 3 => (ratio.unwrap_or_default() * 1e9) as u64,
                 4 => s.last as u64,
                 _ => 0,
@@ -340,7 +369,7 @@ impl Desktop {
             },
             display_count(active as u64).into(),
             if known > 0 {
-                format!("活跃率 {:.1}%", active as f64 * 100. / known as f64).into()
+                format!("{} 个用量未知", total - known).into()
             } else {
                 "尚无统计样本".into()
             },
@@ -360,7 +389,7 @@ impl Desktop {
             });
         }
         (
-            tab_names(&["全部", "已收藏", "未调用", "可更新", "未知"], &counts),
+            tab_names(&["全部", "已收藏", "无记录", "可更新", "未知"], &counts),
             rows.into_iter().map(|r| r.0).collect(),
         )
     }

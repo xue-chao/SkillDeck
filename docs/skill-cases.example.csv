@@ -1,0 +1,8 @@
+task,skill,expected,outcome
+menu-01,pdf,yes,auto
+invoice-02,pdf,yes,auto
+report-03,pdf,yes,none
+mail-04,pdf,no,none
+table-05,pdf,no,auto
+poster-06,pdf,yes,manual
+form-07,pdf,yes,unknown

@@ -2,6 +2,8 @@
 
 mod art;
 mod display;
+mod native;
+mod topology;
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Local};
 use rusqlite::{Connection, OptionalExtension};
@@ -55,6 +57,8 @@ struct Settings {
     light: bool,
     grid: bool,
     enabled: bool,
+    #[serde(default)]
+    native: bool,
     extras: Vec<(String, PathBuf)>,
     favorites: HashSet<PathBuf>,
     updates: Option<PathBuf>,
@@ -66,6 +70,7 @@ enum View {
     Analysis,
     Sources,
     Trash,
+    Map,
 }
 enum Change {
     Remove(PathBuf),
@@ -78,6 +83,9 @@ struct Desktop {
     db: Connection,
     prefs: Settings,
     cat: Catalog,
+    tags: Vec<&'static str>,
+    links: HashSet<PathBuf>,
+    scan_ms: u128,
     history: Vec<manage::Backup>,
     stats: HashMap<PathBuf, usage::Stat>,
     upgrades: HashMap<usize, PathBuf>,
@@ -125,6 +133,9 @@ fn connect(path: &Path) -> Result<Connection> {
     let db = Connection::open(path)?;
     db.busy_timeout(Duration::from_secs(4))?;
     db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS preferences(id INTEGER PRIMARY KEY, data TEXT NOT NULL);")?;
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS judgments(id INTEGER PRIMARY KEY,path TEXT,result INTEGER);",
+    )?;
     usage::init(&db)?;
     manage::init(&db)?;
     Ok(db)
@@ -157,6 +168,9 @@ impl Desktop {
             db,
             prefs,
             cat: Default::default(),
+            tags: vec![],
+            links: HashSet::new(),
+            scan_ms: 0,
             history: vec![],
             stats: HashMap::new(),
             upgrades: HashMap::new(),
@@ -185,25 +199,36 @@ impl Desktop {
     }
     fn load_stats(&mut self) -> Result<()> {
         self.stats = if self.prefs.enabled {
-            usage::stats(&self.db, self.days)?
+            if self.prefs.native {
+                native::read(&self.home, &self.cat, self.days)?
+            } else {
+                usage::stats(&self.db, self.days)?
+            }
         } else {
             HashMap::new()
         };
         Ok(())
     }
     fn scan(&mut self) -> Result<()> {
+        let timer = std::time::Instant::now();
         let active = self
             .agent
             .and_then(|i| self.cat.sources.get(i))
             .map(|s| s.dir.clone());
         self.cat = catalog::scan(&self.home, &self.prefs.extras);
+        self.links = link_index(&self.cat, &self.home);
+        self.tags = topology::index(&self.cat);
+        self.scan_ms = timer.elapsed().as_millis();
         self.agent = self
             .cat
             .sources
             .iter()
             .position(|s| Some(&s.dir) == active.as_ref());
         self.history = manage::history(&self.db)?;
-        self.load_stats()?;
+        if let Err(err) = self.load_stats() {
+            self.stats.clear();
+            self.cat.warnings.push(format!("统计读取失败 {err}"));
+        }
         self.upgrades.clear();
         if let Some(root) = &self.prefs.updates {
             for (id, e) in self.cat.entries.iter().enumerate() {
@@ -226,7 +251,7 @@ impl Desktop {
         Ok(())
     }
     fn import(&mut self, ui: &AppWindow) {
-        if self.importing || !self.prefs.enabled {
+        if self.importing || self.prefs.native || !self.prefs.enabled {
             return;
         }
         self.importing = true;
@@ -340,21 +365,33 @@ impl Desktop {
                 let e = &self.cat.entries[id];
                 let stat = self.stats.get(&e.path);
                 let mut text = if let Some(st) = stat {
-                    format!(
-                        "近 {} 天    {} 次调用    会话召回率 {:.1}%\n{} / {} 个相关会话使用过此技能。最近调用 {}。\n\n仅统计已识别的请求，按技能文件合并来源。",
-                        self.days,
-                        st.calls,
-                        st.hits as f64 * 100. / st.sessions.max(1) as f64,
-                        st.hits,
-                        st.sessions,
-                        display::recent(st.last)
-                    )
+                    if self.prefs.native {
+                        format!(
+                            "Codex 原生事件 · 近 {} 天\n{} 个触发轮次 · {} 个会话\n仅显式 {}  ·  仅隐式 {}  ·  同轮两者 {}\n隐式含命令推断，不能证明任务完成。",
+                            self.days, st.calls, st.sessions, st.modes[0], st.modes[1], st.modes[2]
+                        )
+                    } else {
+                        format!(
+                            "近 {} 天    {} 次估算请求    会话覆盖率 {:.1}%\n{} / {} 个相关会话使用过此技能。最近调用 {}。\n\n仅统计已识别的请求，按技能文件合并来源。",
+                            self.days,
+                            st.calls,
+                            st.hits as f64 * 100. / st.sessions.max(1) as f64,
+                            st.hits,
+                            st.sessions,
+                            display::recent(st.last)
+                        )
+                    }
                 } else {
                     "用量未知。没有可用的会话统计，不能判断该技能是否闲置。".to_string()
                 };
                 text.push_str(&format!(
                     "\n\n{} 个安装位置 · 选择一个位置进行更新或移除。",
                     e.refs.len()
+                ));
+                text.push_str(&format!(
+                    "\n能力推断  {}  ·  实体  {}",
+                    self.tags[id],
+                    self.path_label(&e.path)
                 ));
                 let mut options = vec![button(
                     if self.prefs.favorites.contains(&e.path) {
@@ -364,9 +401,15 @@ impl Desktop {
                     },
                     "fav",
                 )];
+                options.push(choice("查看关系图谱", "map-focus", id as i32, 1));
+                options.push(choice("标注任务 · 查看自动召回率", "labels", id as i32, 1));
                 for (i, (source, path)) in e.refs.iter().enumerate() {
                     let s = &self.cat.sources[*source];
-                    let label = if is_link(path) { "链接" } else { "本地" };
+                    let label = if self.links.contains(path) {
+                        "链接"
+                    } else {
+                        "本地"
+                    };
                     options.push(choice(
                         format!("{}  ·  {}  ·  {}", s.name, label, self.path_label(path)),
                         "location",
@@ -375,7 +418,7 @@ impl Desktop {
                     ));
                 }
                 if stat.is_some_and(|st| st.calls > 0) {
-                    options.push(choice("查看每日调用记录", "daily", id as i32, 1));
+                    options.push(choice("查看每日记录", "daily", id as i32, 1));
                 }
                 dialog(ui, &e.name, text, options);
                 if let Some(st) = stat {
@@ -390,6 +433,33 @@ impl Desktop {
         let (idx, path) = &e.refs[n];
         let link = is_link(path);
         let mut opts = vec![choice("在文件管理器中显示", "show", n as i32, 1)];
+        if self.cat.sources[*idx].name.starts_with("Codex 插件")
+            || self.cat.sources[*idx].name == "Codex 内置"
+            || self.cat.sources[*idx].name.starts_with("本地仓库 ·")
+        {
+            dialog(
+                ui,
+                "只读来源",
+                format!(
+                    "{}\n\n自动发现的仓库、插件缓存和内置技能仅供查看。",
+                    self.path_label(path)
+                ),
+                opts,
+            );
+            return;
+        }
+        if !link && self.links.contains(path) {
+            dialog(
+                ui,
+                "上级目录为软链接",
+                format!(
+                    "{}\n\n操作此入口会影响源目录。请从实体位置管理。",
+                    self.path_label(path)
+                ),
+                opts,
+            );
+            return;
+        }
         if !link {
             opts.push(choice(
                 if self.upgrades.contains_key(&self.selected) {
@@ -514,6 +584,7 @@ impl Desktop {
                     1 => View::Analysis,
                     2 => View::Sources,
                     3 => View::Trash,
+                    4 => View::Map,
                     _ => View::Library,
                 };
                 self.agent = None;
@@ -532,7 +603,9 @@ impl Desktop {
                     return Ok(());
                 }
                 self.agent = Some(n);
-                self.view = View::Library;
+                if self.view != View::Map {
+                    self.view = View::Library;
+                }
                 self.reset(ui);
             }
             "clear" => self.reset(ui),
@@ -551,32 +624,57 @@ impl Desktop {
                 ui.invoke_reset_scroll();
             }
             "stats" => {
-                let (msg, verb) = if self.prefs.enabled {
-                    (
-                        "暂停后不再读取日志，已导入的统计留在本地数据库中。",
-                        "暂停统计",
-                    )
-                } else {
-                    (
-                        "开启后会在本机读取 Codex 和 Claude Code 的 JSONL 会话日志，以及 ~/.skilldeck/events.jsonl。仅保存匹配路径、时间与会话标识摘要，不保存对话正文。\n\n会话召回率 = 发生过调用的会话数 ÷ 相关来源的已记录会话数。只识别明确的技能请求，实际用量可能更高。其他 Agent 需写入标准事件。\n\n首次开启和点击扫描时增量导入日志。",
-                        "启用并导入",
-                    )
-                };
+                let mut opts = vec![
+                    choice("Codex · 原生触发轮次", "meter", 1, 2),
+                    choice("历史日志 · 请求估算", "meter", 2, 1),
+                    button("如何采集与测召回率", "guide"),
+                ];
+                if self.prefs.enabled {
+                    opts.push(choice("暂停读取统计", "meter", 0, 1))
+                }
                 dialog(
                     ui,
-                    "本地使用统计",
-                    msg,
-                    vec![choice(verb, "toggle", 0, 2), button("取消", "close")],
+                    "统计来源",
+                    format!(
+                        "当前 · {}\n\n原生模式读取 ~/.skilldeck/codex-activations.sqlite3。仅汇总唯一匹配的 Codex 用户技能，同轮去重。未接入或同名不明显示未知。\n\n估算模式扫描 Codex、Claude Code 会话日志和标准事件。覆盖率为命中会话占比。两种来源分开统计，均不代表任务成功。",
+                        if !self.prefs.enabled {
+                            "未开启"
+                        } else if self.prefs.native {
+                            "原生触发"
+                        } else {
+                            "请求估算"
+                        }
+                    ),
+                    opts,
                 );
                 return Ok(());
             }
-            "toggle" => {
+            "guide" => {
+                dialog(
+                    ui,
+                    "采集与评测",
+                    "在终端运行 python3 scripts/skill_meter.py start 进入带采集的 Codex CLI。退出后点击扫描目录。仅覆盖从这个入口启动的会话。\n\n自动召回率需要预先标注应触发任务，排除手动和未知。点开技能详情 → 标注任务，记录自动命中与漏用。",
+                    vec![button("返回", "stats")],
+                );
+                return Ok(());
+            }
+            "meter" => {
                 ensure!(!self.importing, "请等待本轮导入完成");
-                self.prefs.enabled = !self.prefs.enabled;
+                self.prefs.enabled = n != 0;
+                self.prefs.native = n == 1;
+                self.stats.clear();
                 self.save()?;
                 close(ui);
                 self.load_stats()?;
                 self.import(ui);
+                self.status = if n == 1 {
+                    "原生模式 · 从采集入口启动 Codex CLI 后扫描同步"
+                } else if n == 0 {
+                    "已暂停统计"
+                } else {
+                    "日志估算模式"
+                }
+                .into();
             }
             "scan" => {
                 self.scan()?;
@@ -622,7 +720,9 @@ impl Desktop {
                     self.save()?;
                     close(ui);
                     self.scan()?;
-                    self.view = View::Library;
+                    if self.view != View::Map {
+                        self.view = View::Library;
+                    }
                     self.agent = self.cat.sources.iter().position(|s| s.dir == path);
                     self.reset(ui);
                 }
@@ -683,7 +783,7 @@ impl Desktop {
                     ui,
                     "排序方式",
                     "未知项始终排在末尾。",
-                    display::SORTS
+                    self.sorts()
                         .iter()
                         .enumerate()
                         .map(|(i, k)| choice(*k, "order", i as i32, 1))
@@ -696,6 +796,183 @@ impl Desktop {
                 self.page = 0;
                 close(ui);
                 ui.invoke_reset_scroll();
+            }
+            "labels" | "judge" => {
+                if cmd == "labels" {
+                    self.selected = n;
+                }
+                let e = &self.cat.entries[self.selected];
+                if cmd == "judge" {
+                    if n == 4 {
+                        self.db.execute("DELETE FROM judgments WHERE id=(SELECT MAX(id) FROM judgments WHERE path=?1)",[e.path.to_string_lossy()])?;
+                    } else {
+                        ensure!(n < 4, "标注无效");
+                        self.db.execute(
+                            "INSERT INTO judgments(path,result) VALUES(?,?)",
+                            rusqlite::params![e.path.to_string_lossy(), n],
+                        )?;
+                    }
+                }
+                let mut counts = [0u32; 4];
+                for i in 0..4 {
+                    counts[i] = self.db.query_row(
+                        "SELECT count(*) FROM judgments WHERE path=? AND result=?",
+                        rusqlite::params![e.path.to_string_lossy(), i],
+                        |r| r.get(0),
+                    )?;
+                }
+                let rate = |hits: u32, other: u32| {
+                    if hits + other == 0 {
+                        "未知".to_string()
+                    } else {
+                        format!(
+                            "{:.1}%  ({}/{})",
+                            100. * hits as f64 / (hits + other) as f64,
+                            hits,
+                            hits + other
+                        )
+                    }
+                };
+                let mut opts = vec![];
+                for (i, t) in [
+                    "应触发 · 已自动触发",
+                    "应触发 · 未触发",
+                    "不应触发 · 误触发",
+                    "不应触发 · 未触发",
+                ]
+                .iter()
+                .enumerate()
+                {
+                    opts.push(choice(
+                        format!("＋   {t}    ·    {}", counts[i]),
+                        "judge",
+                        i as i32,
+                        1,
+                    ));
+                }
+                if counts.iter().sum::<u32>() > 0 {
+                    opts.push(choice("撤销上一条标注", "judge", 4, 3));
+                }
+                opts.push(choice("返回技能详情", "detail", self.selected as i32, 1));
+                dialog(
+                    ui,
+                    "自动召回评测",
+                    format!(
+                        "{}   ·   累计 {} 个标注任务\n\n自动召回率  {}\n精确率  {}\n\n每次点击记一项独立任务。请预先判断是否应触发，排除手动点名、无权限或证据不足的任务。",
+                        e.name,
+                        counts.iter().sum::<u32>(),
+                        rate(counts[0], counts[1]),
+                        rate(counts[0], counts[2])
+                    ),
+                    opts,
+                );
+                return Ok(());
+            }
+            "capabilities" => {
+                let mut counts = std::collections::BTreeMap::new();
+                for (i, e) in self.cat.entries.iter().enumerate() {
+                    if self.agent.is_none_or(|a| e.refs.iter().any(|r| r.0 == a)) {
+                        *counts.entry(self.tags[i]).or_insert(0) += 1;
+                    }
+                }
+                let options = counts
+                    .into_iter()
+                    .map(|(t, n)| {
+                        choice(
+                            format!("{t}    ·    {n} 份技能"),
+                            "tag",
+                            self.tags.iter().position(|x| *x == t).unwrap() as i32,
+                            1,
+                        )
+                    })
+                    .collect();
+                dialog(
+                    ui,
+                    "能力分布",
+                    "按技能名与说明本地匹配，每份技能取一个主要类别。选择类别筛选当前来源。",
+                    options,
+                );
+                return Ok(());
+            }
+            "tag" => {
+                close(ui);
+                self.reset(ui);
+                ui.set_query(self.tags[n].into());
+            }
+            "map-focus" => {
+                close(ui);
+                self.view = View::Map;
+                self.agent = None;
+                self.reset(ui);
+                ui.set_query(
+                    self.cat.entries[n]
+                        .path
+                        .to_string_lossy()
+                        .to_string()
+                        .into(),
+                );
+            }
+            "map-node" => {
+                let e = &self.cat.entries[n];
+                let mut text = format!(
+                    "能力推断   {}\n\n实体文件\n{}\n\n全部安装入口",
+                    self.tags[n],
+                    self.path_label(&e.path)
+                );
+                for (a, p) in &e.refs {
+                    text.push_str(&format!(
+                        "\n\n{}   ·   {}\n{}",
+                        self.cat.sources[*a].name,
+                        if self.links.contains(p) {
+                            "软链接"
+                        } else {
+                            "实体路径"
+                        },
+                        self.path_label(p)
+                    ));
+                }
+                dialog(
+                    ui,
+                    &e.name,
+                    text,
+                    vec![
+                        choice("定位实体目录", "map-open", arg, 2),
+                        choice("管理这份技能", "detail", arg, 1),
+                    ],
+                );
+                return Ok(());
+            }
+            "map-open" => {
+                show_folder(self.cat.entries[n].path.parent().context("路径异常")?)?;
+                return Ok(());
+            }
+            "map-repo" => {
+                let root = topology::repo(&self.cat.entries[n]);
+                dialog(
+                    ui,
+                    "实体目录",
+                    self.path_label(root),
+                    vec![
+                        choice("只看此目录", "map-filter", arg, 2),
+                        choice("在文件管理器中显示", "map-folder", arg, 1),
+                    ],
+                );
+                return Ok(());
+            }
+            "map-folder" => {
+                show_folder(topology::repo(&self.cat.entries[n]))?;
+                return Ok(());
+            }
+            "map-filter" => {
+                close(ui);
+                self.agent = None;
+                self.reset(ui);
+                ui.set_query(
+                    topology::repo(&self.cat.entries[n])
+                        .to_string_lossy()
+                        .to_string()
+                        .into(),
+                );
             }
             "detail" => return self.details(ui, n),
             "star" | "fav" => {
@@ -761,7 +1038,53 @@ fn show_folder(p: &Path) -> Result<()> {
     Ok(())
 }
 
+fn link_index(cat: &Catalog, home: &Path) -> HashSet<PathBuf> {
+    let inherited: Vec<_> = cat
+        .sources
+        .iter()
+        .map(|s| {
+            s.dir
+                .ancestors()
+                .take_while(|p| *p != home && p.components().count() > 2)
+                .any(Path::is_symlink)
+        })
+        .collect();
+    cat.entries
+        .iter()
+        .flat_map(|e| &e.refs)
+        .filter(|(a, p)| inherited[*a] || is_link(p))
+        .map(|(_, p)| p.clone())
+        .collect()
+}
 fn main() -> Result<()> {
+    if std::env::args().any(|s| s == "--scan") {
+        let home = std::env::var_os("SKILLDECK_HOME")
+            .map(PathBuf::from)
+            .or_else(dirs::home_dir)
+            .context("HOME")?;
+        let timer = std::time::Instant::now();
+        let cat = catalog::scan(&home, &[]);
+        let links = link_index(&cat, &home);
+        let tags = topology::index(&cat);
+        let ms = timer.elapsed().as_millis();
+        for s in &cat.sources {
+            if s.count > 0 {
+                println!("{}\t{}", s.name, s.count)
+            }
+        }
+        println!(
+            "{} distinct skills, {} warnings",
+            cat.entries.len(),
+            cat.warnings.len()
+        );
+        println!(
+            "{} links / {} refs, {} tagged, {ms} ms",
+            links.len(),
+            cat.sources.iter().map(|s| s.count).sum::<usize>(),
+            tags.iter().filter(|t| **t != "待分类").count()
+        );
+        return Ok(());
+    }
     let state = Rc::new(RefCell::new(Desktop::load()?));
     if std::env::args().any(|s| s == "--sync") {
         let mut s = state.borrow_mut();
@@ -770,26 +1093,13 @@ fn main() -> Result<()> {
             eprintln!("{msg}")
         }
         s.prefs.enabled = true;
+        s.prefs.native = false;
         s.save()?;
         s.load_stats()?;
         println!(
             "{} skills with session data, {} calls in 30 days",
             s.stats.len(),
             s.stats.values().map(|x| x.calls).sum::<u64>()
-        );
-        return Ok(());
-    }
-    if std::env::args().any(|s| s == "--scan") {
-        let s = state.borrow();
-        for source in &s.cat.sources {
-            if source.count > 0 {
-                println!("{}\t{}", source.name, source.count)
-            }
-        }
-        println!(
-            "{} distinct skills, {} warnings",
-            s.cat.entries.len(),
-            s.cat.warnings.len()
         );
         return Ok(());
     }
@@ -834,6 +1144,9 @@ fn main() -> Result<()> {
             }
         }
     });
+    if std::env::args().any(|a| a == "--map") {
+        state.borrow_mut().view = View::Map;
+    }
     state.borrow_mut().render(&ui);
     if let Some(output) = std::env::var_os("SKILLDECK_PREVIEW") {
         let weak = ui.as_weak();

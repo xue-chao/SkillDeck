@@ -5,6 +5,7 @@ app="dist/SkillDeck.app"
 icons="target/SkillDeck.iconset"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$icons"
 install -m 755 target/release/skilldeck "$app/Contents/MacOS/SkillDeck"
+install -m 644 scripts/skill_meter.py docs/skill-meter.md docs/skill-cases.example.csv "$app/Contents/Resources/"
 swift -module-cache-path "$PWD/target/SwiftCache" scripts/icon.swift "$icons"
 iconutil -c icns "$icons" -o "$app/Contents/Resources/SkillDeck.icns"
 cat > "$app/Contents/Info.plist" <<'PLIST'
@@ -16,8 +17,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleExecutable</key><string>SkillDeck</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleIconFile</key><string>SkillDeck.icns</string>
-<key>CFBundleVersion</key><string>1</string>
-<key>CFBundleShortVersionString</key><string>0.1.0</string>
+<key>CFBundleVersion</key><string>2</string>
+<key>CFBundleShortVersionString</key><string>0.2.0</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
