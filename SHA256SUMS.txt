@@ -1,0 +1,2 @@
+3776c6d323b96039fb5b98a50ac2dfe7ab7756804cac8b93a56d0110bbd801fd  SkillDeck-0.2.0-macOS-Universal.dmg
+8ddffe55bcb0e4a28c34536bfc3acbe7ed2f9305e8d1a349175df4683f0ff3a4  SkillDeck-0.2.0-macOS-Universal.zip
