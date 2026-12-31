@@ -1,0 +1,11 @@
+/target/
+/.local/
+/.audit/
+/dist/
+/design-demo/
+.DS_Store
+*.sqlite*
+*.db*
+*.jsonl
+*.log
+.env*
