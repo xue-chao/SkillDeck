@@ -56,6 +56,16 @@ enum Format {
 
 type Lookup = HashMap<String, HashMap<String, Option<String>>>;
 
+// Agents may log slash-separated paths even when Windows joined the
+// installation directory with backslashes. Keep Unix names byte-for-byte.
+fn lookup_alias(alias: &str) -> String {
+    if cfg!(windows) {
+        alias.replace('/', "\\")
+    } else {
+        alias.to_owned()
+    }
+}
+
 fn lookup(catalog: &Catalog) -> Lookup {
     let mut by_agent = Lookup::new();
     for entry in &catalog.entries {
@@ -79,7 +89,7 @@ fn lookup(catalog: &Catalog) -> Lookup {
             .flatten()
             {
                 paths
-                    .entry(alias.to_owned())
+                    .entry(lookup_alias(alias))
                     .and_modify(|v| {
                         if v.as_deref() != Some(target) {
                             *v = None
@@ -300,7 +310,10 @@ fn import_file(
             ])?;
         }
         for raw in event.calls {
-            let alias = if let Some(relative) = raw.strip_prefix("~/") {
+            let raw = lookup_alias(&raw);
+            let alias = if let Some(relative) =
+                raw.strip_prefix(if cfg!(windows) { "~\\" } else { "~/" })
+            {
                 home.join(relative).to_string_lossy().into_owned()
             } else {
                 raw
@@ -450,6 +463,18 @@ mod tests {
     use crate::catalog::scan;
     use serde_json::json;
     use std::io::Write;
+
+    #[test]
+    fn mixed_separators_follow_the_host_platform() {
+        assert_eq!(
+            lookup_alias(r"C:\Users\test/.codex/skills\demo/SKILL.md"),
+            if cfg!(windows) {
+                r"C:\Users\test\.codex\skills\demo\SKILL.md"
+            } else {
+                r"C:\Users\test/.codex/skills\demo/SKILL.md"
+            }
+        );
+    }
 
     fn skill(home: &Path, agent: &str, name: &str) -> PathBuf {
         let dir = home.join(agent).join("skills").join(name);
