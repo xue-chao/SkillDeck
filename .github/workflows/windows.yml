@@ -1,4 +1,4 @@
-name: SkillDeck 0.2.0 Windows x64
+name: SkillDeck 0.2.1 desktop release
 on:
   push:
     branches: [package-windows-020]
@@ -23,6 +23,12 @@ jobs:
             ~/.cargo/registry
             target
           key: windows-020-${{ hashFiles('Cargo.lock') }}
+          restore-keys: windows-020-
+      - name: Locate Windows resource compiler
+        run: |
+          $rc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\rc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$rc) { throw "Windows SDK not found" }
+          "RC=$($rc.FullName)" >> $env:GITHUB_ENV
       - name: Build Windows x64
         run: cargo +stable build --release --locked --features slint/renderer-software
       - uses: actions/cache/save@v4
@@ -44,6 +50,15 @@ jobs:
           $exe = "$pwd\target\release\skilldeck.exe"
           $bin = [IO.File]::ReadAllBytes($exe)
           if ([BitConverter]::ToUInt16($bin, [BitConverter]::ToInt32($bin,60)+4) -ne 0x8664) { throw 'Expected x64' }
+          $icon = [IO.File]::ReadAllBytes("$pwd\assets\icons\SkillDeck-Cat.ico")
+          $n = [BitConverter]::ToUInt16($icon,4)
+          $haystack = [Convert]::ToHexString($bin)
+          for ($i=0; $i -lt $n; $i++) {
+            $size = [BitConverter]::ToInt32($icon,14+16*$i)
+            $start = [BitConverter]::ToInt32($icon,18+16*$i)
+            if (!$haystack.Contains([Convert]::ToHexString($icon,$start,$size))) { throw "Missing icon layer $i" }
+          }
+          Write-Output "Verified $n embedded icon layers"
           $p = Start-Process $exe -ArgumentList '--scan' -Wait -PassThru -RedirectStandardOutput scan.txt
           if ($p.ExitCode -ne 0 -or !(Select-String -Path scan.txt -SimpleMatch '1 distinct skills')) { throw 'Scan failed' }
           $env:SKILLDECK_PREVIEW = "$pwd\preview.png"
@@ -57,27 +72,32 @@ jobs:
           Copy-Item scripts\skill_meter.py,docs\skill-meter.md,docs\skill-cases.example.csv,Third-Party-Notices.txt SkillDeck
           rustup component add rust-docs --toolchain stable
           Copy-Item "$(rustc +stable --print sysroot)\share\doc\rust\COPYRIGHT-library.html" SkillDeck\Rust-COPYRIGHT.html
-          Compress-Archive -Path SkillDeck -DestinationPath SkillDeck-0.2.0-Windows-x64.zip
+          Compress-Archive -Path SkillDeck -DestinationPath SkillDeck-0.2.1-Windows-x64.zip
       - uses: actions/upload-artifact@v4
         with:
           name: windows-x64
           path: |
-            SkillDeck-0.2.0-Windows-x64.zip
-            release-notes.md
+            SkillDeck-0.2.1-Windows-x64.zip
+            preview.png
+
   publish:
     needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: windows-x64
+          path: packages
       - env:
           GH_TOKEN: ${{ github.token }}
-          GH_REPO: xue-chao/SkillDeck
         run: |
-          unzip -tq SkillDeck-0.2.0-Windows-x64.zip
-          sha256sum SkillDeck-0.2.0-Windows-x64.zip > SHA256SUMS-Windows.txt
-          gh release upload v0.2.0 SkillDeck-0.2.0-Windows-x64.zip SHA256SUMS-Windows.txt
-          gh release edit v0.2.0 --notes-file release-notes.md
+          cd packages
+          sha256sum -c mac.sha256
+          unzip -tq SkillDeck-0.2.1-Windows-x64.zip
+          sha256sum *.dmg *.zip > SHA256SUMS.txt
+          gh release create v0.2.1 --target e778c36aa680057df54c00c3eb2ff1fd435b661b --title 'SkillDeck v0.2.1 · 技能喵' --notes-file ../release-notes.md *.dmg *.zip SHA256SUMS.txt
