@@ -17,5 +17,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release upload v0.2.0 *-Apple-* *-Intel-* SHA256SUMS-macOS.txt
-          gh release view v0.2.0 --json assets -q '.assets[].name' | grep -Fx SkillDeck-0.2.0-Windows-x64.zip
+          if ! gh release view v0.2.0 --json assets -q '.assets[].name' | grep -Fx SkillDeck-0.2.0-Windows-x64.zip; then
+            sed -i '/^| Windows/d; /^\*\*Windows/d; s/，SHA256SUMS-Windows.txt 对应 Windows 版//' notes.md
+          fi
           gh release edit v0.2.0 --notes-file notes.md
