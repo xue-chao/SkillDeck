@@ -1,0 +1,55 @@
+name: Publish signed SkillDeck v0.4.0
+on:
+  push:
+    branches: [publish-v0.4.0]
+permissions:
+  actions: read
+  contents: write
+concurrency: skilldeck-release
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      SOURCE: 77e92e10ddb3a8e4460b8959936c836da2ae5c19
+      BUILD: '53118105664'
+      TAG: v0.4.0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check source and successful build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          test "$(gh api "$repo/commits/main" --jq .sha)" = "$SOURCE"
+          gh api "$repo/actions/runs/$BUILD" | jq -e --arg sha "$SOURCE" '.head_sha == $sha and .conclusion == "success" and .event == "push" and .path == ".github/workflows/release.yml"'
+          test "v$(python3 scripts/release/release.py version)" = "$TAG"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.BUILD }}
+          pattern: native-*
+          merge-multiple: true
+          path: dist
+      - name: Verify five packages with the pinned update key
+        run: |
+          set -euo pipefail
+          cp release/SHA256SUMS.txt release/SHA256SUMS.txt.sig "dist/$TAG/"
+          export SKILLDECK_UPDATE_PUBLIC_KEY="$(cat scripts/release/update-public-key.hex)"
+          python3 -B scripts/release/release.py verify "dist/$TAG"
+      - name: Verify draft and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          gh api "$repo/git/matching-refs/tags/$TAG" | jq -e --arg ref "refs/tags/$TAG" 'all(.[]; .ref != $ref)'
+          gh api "$repo/releases?per_page=100" | jq -e --arg tag "$TAG" 'all(.[]; .tag_name != $tag)'
+          gh release create "$TAG" --draft --target "$SOURCE" --title "SkillDeck $TAG · 应用更新与安全回滚" --notes-file release/notes.md "dist/$TAG/"*
+          id=$(gh release view "$TAG" --json databaseId --jq .databaseId)
+          gh api "$repo/releases/$id" > "$RUNNER_TEMP/draft.json"
+          GITHUB_SHA="$SOURCE" python3 -B scripts/release/check_draft.py "$RUNNER_TEMP/draft.json" "dist/$TAG"
+          gh api --method PATCH "$repo/releases/$id" -F draft=false -f make_latest=true --jq .html_url
