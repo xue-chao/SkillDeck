@@ -1,4 +1,4 @@
-name: SkillDeck 0.2.1 desktop release
+name: SkillDeck 0.3.1 desktop release
 on:
   push:
     branches: [package-windows-020]
@@ -72,12 +72,12 @@ jobs:
           Copy-Item scripts\skill_meter.py,docs\skill-meter.md,docs\skill-cases.example.csv,Third-Party-Notices.txt SkillDeck
           rustup component add rust-docs --toolchain stable
           Copy-Item "$(rustc +stable --print sysroot)\share\doc\rust\COPYRIGHT-library.html" SkillDeck\Rust-COPYRIGHT.html
-          Compress-Archive -Path SkillDeck -DestinationPath SkillDeck-0.2.1-Windows-x64.zip
+          Compress-Archive -Path SkillDeck -DestinationPath SkillDeck-0.3.1-Windows-x64.zip
       - uses: actions/upload-artifact@v4
         with:
           name: windows-x64
           path: |
-            SkillDeck-0.2.1-Windows-x64.zip
+            SkillDeck-0.3.1-Windows-x64.zip
             preview.png
 
   publish:
@@ -96,8 +96,10 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           cd packages
           sha256sum -c mac.sha256
-          unzip -tq SkillDeck-0.2.1-Windows-x64.zip
-          sha256sum *.dmg *.zip > SHA256SUMS.txt
-          gh release create v0.2.1 --target e778c36aa680057df54c00c3eb2ff1fd435b661b --title 'SkillDeck v0.2.1 · 技能喵' --notes-file ../release-notes.md *.dmg *.zip SHA256SUMS.txt
+          unzip -tq SkillDeck-0.3.1-Windows-x64.zip
+          sha256sum SkillDeck-0.3.1-*.dmg SkillDeck-0.3.1-*.zip > SHA256SUMS.txt
+          test "$(wc -l < SHA256SUMS.txt)" -eq 5
+          gh release create v0.3.1 --target 9d22e7b3d63a697ae79f13ded263de5914aed82e --title 'SkillDeck v0.3.1 · 全景关系图' --notes-file ../release-notes.md SkillDeck-0.3.1-*.dmg SkillDeck-0.3.1-*.zip SHA256SUMS.txt
