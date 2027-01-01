@@ -81,6 +81,7 @@ impl Desktop {
             ),
             ("回收站", "♲", self.history.len()),
             ("关系图谱", "⌘", 0),
+            ("链接与清理", "↗", self.cat.broken.len()),
         ];
         ui.set_menus(model(
             menus
@@ -134,6 +135,11 @@ impl Desktop {
         ui.set_agent(self.agent.map_or(-1, |i| i as i32));
         ui.set_enabled_stats(self.prefs.enabled);
         ui.set_current_tab(self.tab as i32);
+        ui.set_agent_cleanable(
+            self.agent
+                .is_some_and(|idx| cleanup::agent_name(&self.cat.sources[idx].name).is_some()),
+        );
+        let title = self.cleanup_title();
         ui.set_heading(
             match self.view {
                 View::Library => self.agent.map_or("技能库", |i| &self.cat.sources[i].name),
@@ -141,6 +147,7 @@ impl Desktop {
                 View::Sources => "来源管理",
                 View::Trash => "回收站",
                 View::Map => "关系图谱",
+                View::Cleanup => &title,
             }
             .into(),
         );
@@ -159,6 +166,7 @@ impl Desktop {
             return;
         }
         let (tabs, items) = match self.view {
+            View::Cleanup => self.cleanup_list(ui, q),
             View::Sources => {
                 let mut counts = [0; 3];
                 let mut out = vec![];
@@ -178,6 +186,12 @@ impl Desktop {
                         name: s.name.clone().into(),
                         agent: self.path_label(&s.dir).into(),
                         mark: source_mark(&s.name).into(),
+                        operation: if cleanup::agent_name(&s.name).is_some() {
+                            "查找清理"
+                        } else {
+                            ""
+                        }
+                        .into(),
                         tint: tint(i),
                         recent: if ready {
                             format!("{} 条记录", s.count).into()
@@ -193,12 +207,14 @@ impl Desktop {
                 let mut out = vec![];
                 let mut counts = [0; 3];
                 for (i, b) in self.history.iter().enumerate() {
-                    let name = b
-                        .original
-                        .parent()
-                        .and_then(Path::file_name)
-                        .unwrap_or_default()
-                        .to_string_lossy();
+                    let name = if b.exact {
+                        Some(b.original.as_path())
+                    } else {
+                        b.original.parent()
+                    }
+                    .and_then(Path::file_name)
+                    .unwrap_or_default()
+                    .to_string_lossy();
                     if !b.original.to_string_lossy().to_lowercase().contains(q) {
                         continue;
                     }
@@ -221,7 +237,10 @@ impl Desktop {
                         ..Default::default()
                     });
                 }
-                (tab_names(&["全部备份", "已移除", "更新前"], &counts), out)
+                (
+                    tab_names(&["全部备份", "已移除", "更新或修复前"], &counts),
+                    out,
+                )
             }
             _ => self.library(ui, q),
         };
@@ -234,6 +253,7 @@ impl Desktop {
             .take(PAGE)
             .map(|mut s| {
                 if matches!(self.view, View::Library | View::Analysis) {
+                    s.operation = self.skill_operation(s.id as usize).into();
                     if let Some(st) = self.stats.get(&self.cat.entries[s.id as usize].path) {
                         s.trend = art::plot(&st.daily, self.prefs.light, false)
                     }
@@ -328,6 +348,8 @@ impl Desktop {
                     ratio.map_or_else(|| "—".into(), |v| format!("{:.1}%", 100. * v).into())
                 },
                 ratio: ratio.unwrap_or_default() as f32,
+                operation: Default::default(),
+                repairable: false,
                 trend: Image::default(),
                 recent: st.map_or_else(|| "未知".into(), |s| recent(s.last).into()),
             };

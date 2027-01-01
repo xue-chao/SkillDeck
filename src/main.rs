@@ -3,8 +3,10 @@
 mod app_update;
 mod art;
 mod atlas;
+mod cleanup;
 mod display;
 mod native;
+mod project_traces;
 mod relations;
 mod topology;
 use anyhow::{Context, Result, bail, ensure};
@@ -44,9 +46,21 @@ fn button(label: &str, cmd: &str) -> Action {
 fn dialog(ui: &AppWindow, title: &str, body: impl Into<SharedString>, actions: Vec<Action>) {
     ui.set_chart(Image::default());
     ui.set_update_progress(-1);
-    ui.set_dialog_height(650.0);
+    let confirm = actions.len() == 2 && actions.iter().any(|a| a.cmd == "apply");
+    ui.set_confirming(confirm);
+    let body = body.into();
+    let height = if confirm {
+        let lines = body
+            .lines()
+            .map(|line| line.chars().count() / 44 + 1)
+            .sum::<usize>();
+        (194.0 + lines as f32 * 22.0).clamp(320.0, 650.0)
+    } else {
+        650.0
+    };
+    ui.set_dialog_height(height);
     ui.set_dialog(title.into());
-    ui.set_body(body.into());
+    ui.set_body(body);
     ui.set_actions(model(actions));
 }
 fn close(ui: &AppWindow) {
@@ -77,9 +91,11 @@ enum View {
     Sources,
     Trash,
     Map,
+    Cleanup,
 }
 enum Change {
-    Remove(PathBuf),
+    Remove(PathBuf, manage::Snapshot),
+    Batch(Vec<cleanup::Edit>),
     Update(PathBuf, PathBuf),
     Restore(i64),
 }
@@ -98,6 +114,7 @@ struct Desktop {
     stats: HashMap<PathBuf, usage::Stat>,
     upgrades: HashMap<usize, PathBuf>,
     view: View,
+    cleanup: cleanup::Cleanup,
     agent: Option<usize>,
     days: u32,
     tab: usize,
@@ -189,6 +206,7 @@ impl Desktop {
             stats: HashMap::new(),
             upgrades: HashMap::new(),
             view: View::Library,
+            cleanup: Default::default(),
             agent: None,
             days: 30,
             tab: 0,
@@ -263,7 +281,19 @@ impl Desktop {
         if !self.cat.warnings.is_empty() {
             self.status = format!("{} 个目录读取异常，可在设置中查看", self.cat.warnings.len());
         }
+        self.broken_status();
+        if self.view == View::Cleanup {
+            self.refresh_cleanup();
+        }
         Ok(())
+    }
+    fn broken_status(&mut self) {
+        if !self.cat.broken.is_empty() {
+            self.status.push_str(&format!(
+                "  ·  {} 个失效链接，见「链接与清理」",
+                self.cat.broken.len()
+            ));
+        }
     }
     fn import(&mut self, ui: &AppWindow) {
         if self.importing || self.prefs.native || !self.prefs.enabled {
@@ -313,6 +343,7 @@ impl Desktop {
                 },
                 "stats",
             ),
+            button("管理失效链接", "clean-global"),
             button("添加技能目录", "add"),
             button("选择本地更新库", "updates"),
         ];
@@ -338,14 +369,15 @@ impl Desktop {
                 .unwrap_or("未设置".into())
         );
         if !self.cat.warnings.is_empty() {
-            text.push_str("\n");
-            text.push_str(&self.cat.warnings.join("\n"))
+            text.push_str(&format!("\n{} 条扫描提示", self.cat.warnings.len()));
+            opts.push(button("查看扫描提示", "warnings"));
         }
         dialog(ui, "设置与数据", text, opts)
     }
 
     fn details(&mut self, ui: &AppWindow, id: usize) -> Result<()> {
         match self.view {
+            View::Cleanup => return self.cleanup_details(ui, id),
             View::Trash => {
                 let b = &self.history[id];
                 self.pending = Some(Change::Restore(b.id));
@@ -353,19 +385,27 @@ impl Desktop {
                     ui,
                     "还原备份",
                     format!(
-                        "原始路径\n{}\n\n如果原位置已有技能，请先将当前版本移入回收站。不会覆盖已有文件。",
-                        self.path_label(&b.original)
+                        "原始路径\n{}\n\n{}",
+                        self.path_label(&b.original),
+                        if b.exact && b.updated {
+                            "将撤销这次修复，恢复原来的失效链接。如果当前链接已经改变，将停止还原。"
+                        } else {
+                            "原位置已有文件时将停止还原，不会覆盖。"
+                        }
                     ),
                     vec![choice("确认还原", "apply", 0, 2), button("取消", "close")],
                 );
             }
             View::Sources => {
                 let s = &self.cat.sources[id];
-                let actions = if s.dir.is_dir() {
+                let mut actions = if s.dir.is_dir() {
                     vec![choice("查看技能", "agent", id as i32, 2)]
                 } else {
                     vec![choice("关联本地技能目录", "bind", id as i32, 2)]
                 };
+                if cleanup::agent_name(&s.name).is_some() {
+                    actions.push(choice("查找并清理此 Agent", "clean-source", id as i32, 1));
+                }
                 dialog(
                     ui,
                     &s.name,
@@ -425,6 +465,10 @@ impl Desktop {
                     },
                     "fav",
                 )];
+                let op = self.skill_operation(id);
+                if !op.is_empty() {
+                    options.insert(0, choice(op, "quick-remove", id as i32, 3));
+                }
                 options.push(choice("查看关系图谱", "map-focus", id as i32, 1));
                 options.push(choice("标注任务 · 查看自动召回率", "labels", id as i32, 1));
                 for (i, (source, path)) in e.refs.iter().enumerate() {
@@ -462,16 +506,14 @@ impl Desktop {
             .take_while(|p| *p != self.home && p.components().count() > 2)
             .any(Path::is_symlink);
         let mut opts = vec![choice("在文件管理器中显示", "show", n as i32, 1)];
-        if self.cat.sources[*idx].name.starts_with("Codex 插件")
-            || self.cat.sources[*idx].name.starts_with("Claude 插件")
-            || self.cat.sources[*idx].name == "Codex 内置"
-            || self.cat.sources[*idx].name.starts_with("本地仓库 ·")
+        if cleanup::readonly(&self.cat.sources[*idx].name)
+            || path.parent() == Some(self.cat.sources[*idx].dir.as_path())
         {
             dialog(
                 ui,
                 "只读来源",
                 format!(
-                    "{}\n\n自动发现的仓库、插件缓存和内置技能仅供查看。",
+                    "{}\n\n仓库、插件缓存、内置技能和直接关联的根目录仅供查看。",
                     self.path_label(path)
                 ),
                 opts,
@@ -558,29 +600,14 @@ impl Desktop {
             );
             self.pending = Some(Change::Update(path.clone(), new));
         } else {
-            ensure!(e.refs.len() == 1 || is_link(path), "共享源不可直接移除");
-            dialog(
-                ui,
-                "确认移除",
-                format!(
-                    "{}\n\n{}。可以从回收站还原。",
-                    self.path_label(path),
-                    if is_link(path) {
-                        "只移除此安装链接，保留源文件"
-                    } else {
-                        "将技能目录移入回收站"
-                    }
-                ),
-                vec![choice("确认移除", "apply", 0, 3), button("取消", "close")],
-            );
-            self.pending = Some(Change::Remove(path.clone()));
+            return self.prepare_skill_removal(ui, n);
         }
         Ok(())
     }
     fn apply(&mut self, ui: &AppWindow) -> Result<()> {
         let op = self.pending.take().context("操作已过期")?;
-        match &op {
-            Change::Remove(p) | Change::Update(p, _) => {
+        match op {
+            Change::Remove(ref p, _) | Change::Update(ref p, _) => {
                 let fresh = catalog::scan(&self.home, &self.prefs.extras);
                 let old = &self.cat.entries[self.selected];
                 ensure!(
@@ -591,10 +618,12 @@ impl Desktop {
                 );
                 match op {
                     Change::Update(ref p, ref new) => manage::update(&self.db, p, new)?,
-                    _ => manage::remove(&self.db, p)?,
+                    Change::Remove(_, ref snapshot) => manage::detach(&self.db, snapshot, None)?,
+                    _ => unreachable!(),
                 }
             }
-            Change::Restore(id) => manage::restore(&self.db, *id)?,
+            Change::Batch(edits) => return self.execute_edits(ui, edits),
+            Change::Restore(id) => manage::restore(&self.db, id)?,
         }
         close(ui);
         self.scan()?;
@@ -609,6 +638,15 @@ impl Desktop {
                 close(ui);
                 return Ok(());
             }
+            "warnings" => dialog(
+                ui,
+                "扫描提示",
+                self.cat.warnings.join("\n"),
+                vec![button("关闭", "close")],
+            ),
+            "quick-remove" => return self.quick_remove(ui, n),
+            cmd if cmd.starts_with("clean-") => return self.cleanup_action(ui, cmd, n),
+            "view" if n == 5 => self.enter_cleanup(ui, None),
             "view" => {
                 if n == 4 && self.view != View::Map {
                     self.overview = true;
@@ -623,15 +661,25 @@ impl Desktop {
                 self.agent = None;
                 self.reset(ui);
             }
+            "agent"
+                if self.view == View::Cleanup
+                    && cleanup::agent_name(&self.cat.sources[n].name).is_some() =>
+            {
+                return self.cleanup_action(ui, "clean-source", n);
+            }
             "agent" => {
                 close(ui);
                 if !self.cat.sources[n].dir.is_dir() {
                     let s = &self.cat.sources[n];
+                    let mut actions = vec![choice("选择技能目录", "bind", arg, 2)];
+                    if cleanup::agent_name(&s.name).is_some() {
+                        actions.push(choice("查找并清理此 Agent", "clean-source", arg, 1));
+                    }
                     dialog(
                         ui,
                         &s.name,
                         "暂未找到本地技能目录。请选择包含各技能子文件夹的目录。豆包工作请选 .user_skills。",
-                        vec![choice("选择技能目录", "bind", arg, 2)],
+                        actions,
                     );
                     return Ok(());
                 }
@@ -642,7 +690,7 @@ impl Desktop {
                 }
                 self.reset(ui);
             }
-            "clear" if self.view != View::Map => self.reset(ui),
+            "clear" if !matches!(self.view, View::Map | View::Cleanup) => self.reset(ui),
             "clear" => {
                 self.map.trail.clear();
                 ui.set_query("".into());
@@ -720,14 +768,6 @@ impl Desktop {
                 self.scan()?;
                 ui.invoke_reset_scroll();
                 self.import(ui);
-                if !self.cat.warnings.is_empty() {
-                    dialog(
-                        ui,
-                        "部分目录未读取",
-                        self.cat.warnings.join("\n"),
-                        vec![button("知道了", "close")],
-                    )
-                }
             }
             "finish" => {
                 self.importing = false;
@@ -739,6 +779,7 @@ impl Desktop {
                     self.cat.warnings.extend(warnings.clone());
                     format!("{} · 详见设置", warnings[0])
                 };
+                self.broken_status();
             }
             "add" | "bind" => {
                 if let Some(path) = pick("选择技能、技能库或含技能的项目文件夹") {
@@ -806,6 +847,9 @@ impl Desktop {
                 self.load_stats()?;
                 self.page = 0;
                 ui.invoke_reset_scroll();
+            }
+            "tab" if self.view == View::Cleanup && n == 2 && self.cleanup.agent.is_none() => {
+                return self.cleanup_action(ui, "clean-projects", 0);
             }
             "tab" => {
                 self.map.trail.clear();
@@ -1193,8 +1237,9 @@ fn main() -> Result<()> {
             }
         }
         println!(
-            "{} distinct skills, {} warnings",
+            "{} distinct skills, {} broken links, {} warnings",
             cat.entries.len(),
+            cat.broken.len(),
             cat.warnings.len()
         );
         println!(
@@ -1327,6 +1372,17 @@ fn main() -> Result<()> {
                 d.map.trail.push(id);
             }
         }
+    }
+    if std::env::args().any(|a| a == "--cleanup") {
+        let source =
+            std::env::args().find_map(|arg| arg.strip_prefix("--source=").map(str::to_owned));
+        if let Some(name) = &source {
+            ensure!(
+                cleanup::agent_name(name) == Some(name.as_str()),
+                "未知 Agent"
+            );
+        }
+        state.borrow_mut().enter_cleanup(&ui, source);
     }
     state.borrow_mut().render(&ui);
     state.borrow().refresh_update_badge(&ui);

@@ -3,7 +3,7 @@ export struct MapNode {col:int, id:int, pos:float, title:string, subtitle:string
 export struct AtlasLabel {x:float,y:float,span:float,title:string,hub:bool,picked:bool}
 export struct MapBand {nodes:[MapNode], wires:image, height:int}
 export struct SourceRow { id: int, name: string, badge: string, count: string, tint: color, path: string, heading: string }
-export struct SkillRow { id: int, name: string, agent: string, mark: string, tint: color, calls: string, rate: string, ratio: float, trend: image, recent: string, star: bool, upgrade: bool }
+export struct SkillRow { id: int, name: string, agent: string, mark: string, tint: color, calls: string, rate: string, ratio: float, trend: image, recent: string, star: bool, upgrade: bool, operation: string, repairable: bool }
 export struct Action { label: string, cmd: string, id: int, style: int }
 export global P {
     in-out property <bool> light;
@@ -100,7 +100,8 @@ component Skill inherits Rectangle {
     in property <SkillRow> skill;
     in property <bool> grid;
     in property <bool> compact;
-    height: grid ? 148px : 62px;
+    in property <bool> cleanup;
+    height: grid ? 148px : cleanup ? 86px : 62px;
     background: hit.has-hover ? P.hi : P.card;
     border-radius: grid ? 10px : 0px;
     border-color: P.line; border-width: grid ? 1px : 0px;
@@ -115,26 +116,43 @@ component Skill inherits Rectangle {
                 if root.skill.upgrade: T {text: "可更新"; font-size: 11px; color: P.warn;}
             }
         }
-        T {width: 16%; text: root.skill.agent; color: P.muted;}
-        T {width: 10%; text: root.skill.calls; font-family: P.mono; font-weight: 600;}
-        Rectangle {width: 16%;
+        T {width: 13%; text: root.skill.agent; color: P.muted;}
+        T {width: 9%; text: root.skill.calls; font-family: P.mono; font-weight: 600;}
+        Rectangle {width: 13%;
             T { x:0; text: root.skill.rate; font-family: P.mono; width: 54px; }
             if root.skill.ratio > 0: Rectangle { x: 57px; width: max(0px,parent.width - 70px); height: 5px; background: P.line; border-radius: 3px;
                 Rectangle {x:0; width: parent.width * root.skill.ratio; background: P.accent; border-radius: 3px;}
             }
         }
-        Rectangle {width: 14%;
+        Rectangle {width: 11%;
             Image {x:0; source: root.skill.trend; width: parent.width - 12px; height: 30px; image-fit: fill;}
         }
         T {width: 11%; text: root.skill.recent; color: P.muted; font-size: 12px;}
         Rectangle {width:33px; Key {width: 33px; height: 32px; label: root.skill.star ? "★" : "☆"; marked: root.skill.star; size: 17px; cmd: "star"; arg: root.skill.id;}}
+        Rectangle { width:76px;
+            if root.skill.operation!="": Key {height:32px; width:76px; size:12px; label:root.skill.operation; cmd:"quick-remove"; arg:root.skill.id; style:3;}
+            if root.skill.operation=="": T {text:"受保护";horizontal-alignment:center;color:P.muted;font-size:12px;}
+        }
     }
-    if compact: HorizontalLayout {
+    if cleanup: HorizontalLayout {
+        padding-left:16px; padding-right:16px; spacing:12px;
+        Rectangle {width:34px; Badge {skill:root.skill;}}
+        VerticalLayout {alignment:center; spacing:3px; horizontal-stretch:1;
+            T {text:root.skill.name; font-weight:650; color:root.skill.mark=="!" ? P.warn : P.fg; }
+            T {text:root.skill.agent; font-family:P.mono; font-size:12px; }
+            if root.skill.recent!="": T {text:root.skill.recent; color:P.muted; font-family:P.mono; font-size:12px;}
+        }
+        if root.skill.repairable: Rectangle {width:70px; Key {width:70px;height:32px;label:"修复";cmd:"clean-repair";arg:root.skill.id;style:1;}}
+        if root.skill.operation!="": Rectangle {width:92px; Key {width:92px;height:32px;label:root.skill.operation;cmd:"clean-remove";arg:root.skill.id;style:3;}}
+        if root.skill.operation=="": T {text:"仅查看";color:P.muted;}
+    }
+    if compact && !cleanup: HorizontalLayout {
         padding-left: 18px; padding-right: 18px; spacing: 16px;
         Rectangle {width:34px; Badge {skill:root.skill;}}
         T {width: 24%; text:root.skill.name; font-weight:650; font-family:P.mono;}
         T {horizontal-stretch:1; text:root.skill.agent; color:P.muted; font-size:12px;}
         T {text:root.skill.recent; color:P.accent;}
+        if root.skill.operation!="": Rectangle {width:86px;Key {width:86px;height:32px;label:root.skill.operation;cmd:"clean-source";arg:root.skill.id;style:1;}}
         T {text: "›"; font-size:20px; color:P.muted;}
     }
     if grid: VerticalLayout {
@@ -152,6 +170,7 @@ component Skill inherits Rectangle {
         HorizontalLayout {
             T {text: root.skill.agent; color: P.muted; horizontal-stretch:1;}
             T {text: root.skill.upgrade ? "可更新" : root.skill.recent; color: root.skill.upgrade ? P.warn : P.muted; }
+            if root.skill.operation!="": Key {label:root.skill.operation;cmd:"quick-remove";arg:root.skill.id;style:3;width:68px;height:29px;size:12px;}
         }
     }
 }
@@ -367,6 +386,11 @@ export component AppWindow inherits Window {
     in property <[string]> metrics;
     in property <[string]> tabs;
     in property <int> current-tab;
+    in property <bool> agent-cleanable;
+    in property <int> cleanup-count;
+    in property <bool> cleanup-scoped;
+    in property <string> cleanup-folder;
+    in property <int> cleanup-issues;
     in property <int> view;
     in property <int> agent;
     in property <string> heading;
@@ -393,7 +417,7 @@ export component AppWindow inherits Window {
     in property <string> atlas-hint;
     in property <int> atlas-matches;
     private property <int> list-cols: root.grid && root.view < 2 ? (root.width >= 1240px ? 3 : 2) : 1;
-    private property <length> list-step: root.list-cols > 1 ? 158px : 62px;
+    private property <length> list-step: root.list-cols > 1 ? 158px : root.view==5 ? 86px : 62px;
     in property <int> focus-id: -1;
     in property <string> map-scope;
     in property <[MapNode]> map-refs;
@@ -404,6 +428,7 @@ export component AppWindow inherits Window {
     public function reset-inspector() {detail-epoch+=1;}
     in property <string> graph-caption;
     in-out property <string> query;
+    in property <bool> confirming;
     in property <string> dialog;
     in property <string> update-badge;
     in property <int> update-progress: -1;
@@ -452,14 +477,15 @@ export component AppWindow inherits Window {
         HorizontalLayout {
             height: 80px; padding-top:22px; padding-bottom:22px; spacing: 12px;
             T {text: root.heading; font-size: 24px; font-weight: 720; horizontal-stretch: 1;}
-            if root.view < 2: Key {
+            if root.view==0 && root.agent-cleanable: Key {label:"清理此 Agent";cmd:"clean-source";arg:root.agent;style:1;width:110px;height:36px;}
+            if root.view==1 || (root.view==0 && !root.agent-cleanable): Key {
                 label: root.enabled-stats ? (root.native-mode ? "●  原生统计" : "●  日志估算") : "接入统计"; cmd:"stats"; style:1; width:110px; height:36px; marked:root.enabled-stats;
             }
             Rectangle {
                 width: min(290px, root.width * 0.22); height: 36px; border-radius: 7px; background: P.card;
                 border-width: 1px; border-color: entry.has-focus ? P.accent : P.line;
                 Image {x:11px; width:16px; height:16px; source:@image-url("search.svg");}
-                if root.query == "": T {x:34px; text:root.view==4 && root.overview && root.focus-id<0 ? "在全图中定位技能或来源…" : "搜索技能、能力或来源…"; color:P.muted;}
+                if root.query == "": T {x:34px; text:root.view==5 ? "搜索 Agent、路径或目标…" : root.view==4 && root.overview && root.focus-id<0 ? "在全图中定位技能或来源…" : "搜索技能、能力或来源…"; color:P.muted;}
                 entry := TextInput {
                     x: 34px; width: parent.width - 62px; height: parent.height; vertical-alignment:center;
                     color: P.fg; selection-background-color:P.accent; selection-foreground-color:P.ink;
@@ -467,7 +493,8 @@ export component AppWindow inherits Window {
                 }
                 if root.query != "": Key {x:parent.width - 30px; width:30px; label:"×"; cmd:"clear";}
             }
-            Key {label: "＋  添加目录"; cmd:"add"; width:105px; style:1; height:36px;}
+            if root.view==5: Key {label:root.cleanup-scoped ? "切换 Agent" : "按 Agent 查找";cmd:"clean-choose";width:112px;style:1;height:36px;}
+            if root.view!=5: Key {label: "＋  添加目录"; cmd:"add"; width:105px; style:1; height:36px;}
             Key {label: "↻  扫描目录"; cmd:"scan"; width:108px; style:2; height:36px;}
         }
         if root.view < 2: Rectangle {
@@ -486,6 +513,15 @@ export component AppWindow inherits Window {
             }
             Key {x:parent.width - 119px; y:13px; width:102px; height:31px; label:root.span+"  ▾"; style:1; cmd:"period"; size:12px;}
         }
+        if root.view==5: Rectangle {height:56px;background:P.card;border-color:P.line;border-width:1px;border-radius:9px;
+            HorizontalLayout {padding-left:14px;padding-right:14px;padding-top:11px;padding-bottom:11px;spacing:8px;
+                T {horizontal-stretch:1; text:!root.cleanup-scoped ? "全部来源  ·  选择 Agent 可批量移除链接，查找项目规则与配置" : root.cleanup-folder!="" ? root.cleanup-folder : root.current-tab==2 ? "常用代码目录  ·  仅清理专属文件和技能链接" : "用户目录与常用代码目录  ·  保留软链接目标"; color:P.muted;}
+                if root.cleanup-issues>0: Key {label:"扫描提示 "+root.cleanup-issues;cmd:"clean-warnings";style:1;width:106px;}
+                if root.cleanup-scoped && root.cleanup-folder!="": Key {label:"默认范围";cmd:"clean-default";style:1;width:92px;}
+                if root.cleanup-scoped: Key {label:"选择项目";cmd:"clean-folder";style:1;width:92px;}
+                if root.cleanup-scoped: Key {label:"全部来源";cmd:"clean-global";style:1;width:92px;}
+            }
+        }
         if root.view==4 && root.focus-id>=0: HorizontalLayout {height:62px;padding-top:14px;padding-bottom:14px;spacing:10px;
             Key {label:root.can-step ? "‹  上一级" : "‹  图谱";cmd:"map-back";style:1;width:82px;}
             T {text:root.map-center.title; font-weight:650;horizontal-stretch:1;}
@@ -494,6 +530,11 @@ export component AppWindow inherits Window {
         if root.view!=4 || root.focus-id<0: HorizontalLayout {height:62px; padding-top:15px; padding-bottom:14px; spacing:4px;
             for tab[idx] in root.tabs: Key {label:tab; arg:idx; horizontal-stretch:0; cmd:"tab"; selected:root.current-tab == idx; height:32px; size:12px;}
             Rectangle {horizontal-stretch: 1;}
+            if root.view==5 && root.cleanup-count>0 && root.current-tab==0: Key {label:"批量修复";cmd:"clean-fix";style:1;height:32px;width:92px;}
+            if root.view==5 && root.cleanup-count>0 && (root.current-tab==0 || root.cleanup-scoped): Key {
+                label:(root.current-tab==0 ? "清理失效链接" : root.current-tab==1 ? "批量移除链接" : "清理项目痕迹")+"  "+root.cleanup-count;
+                cmd:"clean-batch";style:3;height:32px;width:145px;
+            }
             if root.view==4: Key {label:"全景图";cmd:"map-mode";arg:1;selected:root.overview;height:32px;width:72px;}
             if root.view==4: Key {label:"安装图";cmd:"map-mode";arg:0;selected:!root.overview;height:32px;width:72px;}
             if root.view < 2: Key {label:root.sort; width:106px; style:1; cmd:"sort"; height:33px;}
@@ -502,12 +543,13 @@ export component AppWindow inherits Window {
         if !root.grid && root.view < 2: Rectangle {height: 41px; background:P.hi; border-radius:7px;
             HorizontalLayout {padding-left:18px; padding-right:12px; spacing:10px;
                 T {text:"技能名称"; color:P.muted; horizontal-stretch:1;}
-                T {text:"Agent / 来源"; color:P.muted; width:16%;}
-                T {text:root.native-mode ? "触发轮次" : "估算请求"; color:P.muted; width:10%;}
-                T {text:root.native-mode ? "触发会话数" : "会话覆盖率"; color:P.muted; width:16%;}
-                T {text:"趋势"; color:P.muted; width:14%;}
+                T {text:"Agent / 来源"; color:P.muted; width:13%;}
+                T {text:root.native-mode ? "触发轮次" : "估算请求"; color:P.muted; width:9%;}
+                T {text:root.native-mode ? "触发会话数" : "会话覆盖率"; color:P.muted; width:13%;}
+                T {text:"趋势"; color:P.muted; width:11%;}
                 T {text:"最近记录"; color:P.muted; width:11%;}
                 T {text:"收藏"; color:P.muted; width:33px;}
+                T {text:"操作";color:P.muted;width:76px;horizontal-alignment:center;}
             }
         }
         if root.view == 4: Rectangle {
@@ -554,9 +596,9 @@ export component AppWindow inherits Window {
 
             content-width: self.visible-width;
             content-height: max(self.visible-height,ceil(root.items.length / root.list-cols) * root.list-step);
-            if root.items.length == 0: T {text:root.view == 3 ? "回收站为空" : "没有符合条件的记录"; color:P.muted; width:parent.width; height:130px; horizontal-alignment:center;}
+            if root.items.length == 0: T {text:root.view == 3 ? "回收站为空" : root.view==5 && root.current-tab==0 && root.query=="" ? "未发现失效链接" : "没有符合条件的记录"; color:P.muted; width:parent.width; height:130px; horizontal-alignment:center;}
             for item[i] in root.items: Skill {
-                skill:item; compact:root.view >= 2; grid:root.list-cols > 1;
+                skill:item; cleanup:root.view==5; compact:root.view >= 2; grid:root.list-cols > 1;
                 x: mod(i,root.list-cols) * (self.width + 10px);
                 y: floor(i / root.list-cols) * root.list-step;
                 width: (parent.width + 10px) / root.list-cols - 10px;
@@ -583,16 +625,22 @@ export component AppWindow inherits Window {
                     Key {label:"×"; cmd:"close"; width:32px; size:20px;}
                 }
                 ScrollView {
+                    vertical-stretch:1;
+                    in property<string> current-body:root.body;
+                    changed current-body => {self.content-y=0px;}
                     content-width: self.visible-width;
                     VerticalLayout {spacing:10px; padding-right:8px; alignment: start;
-                        Text {text:root.body; color:P.muted; font-size:14px; wrap:word-wrap; }
+                        Text {text:root.body; color:P.muted; font-size:14px; wrap:char-wrap; }
                         if root.update-progress >= 0: Rectangle {
                             height: 6px; background: P.line; border-radius: 3px;
                             Rectangle {x:0; height: parent.height; width: parent.width * root.update-progress / 100; background: P.accent; border-radius: 3px;}
                         }
                         if root.chart.width > 0: Image { source:root.chart; height:82px; image-fit:fill; }
-                        for a in root.actions: Key {label:a.label; height:40px; style:a.style; align-start:true; cmd:a.cmd; arg:a.id;}
+                        for a in root.actions: Key {visible:!root.confirming;label:a.label; height:40px; style:a.style; align-start:true; cmd:a.cmd; arg:a.id;}
                     }
+                }
+                if root.confirming: HorizontalLayout {height:42px;spacing:12px;
+                    for a in root.actions: Key {label:a.label; style:a.style; cmd:a.cmd; arg:a.id;}
                 }
             }
         }

@@ -504,7 +504,9 @@ mod tests {
         assert_eq!(c.entries[0].refs.len(), 2);
         assert_eq!(link_index(&c, home).len(), 1);
         assert_eq!(index(&c), vec!["文档办公"]);
-        assert_eq!(c.warnings.len(), 1);
+        assert!(c.warnings.is_empty());
+        assert_eq!(c.broken.len(), 1);
+        assert_eq!(c.broken[0].path, entry.join("dangling"));
         Ok(())
     }
 }

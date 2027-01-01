@@ -5,6 +5,7 @@
 //! and Windows data locations, as well as manually associated skill folders.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -24,11 +25,64 @@ pub struct Entry {
     pub refs: Vec<(usize, PathBuf)>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrokenLink {
+    pub source: usize,
+    /// The link itself, either an installation directory or SKILL.md.
+    pub path: PathBuf,
+    /// Kept verbatim so a relative link can be checked again before changing it.
+    pub target: PathBuf,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Catalog {
     pub sources: Vec<Source>,
     pub entries: Vec<Entry>,
     pub warnings: Vec<String>,
+    pub broken: Vec<BrokenLink>,
+    // Real manifests only. Bundled sources can be repair candidates without
+    // becoming installations owned by the Agent that stores the bundle.
+    candidates: HashMap<OsString, Vec<PathBuf>>,
+}
+
+impl Catalog {
+    pub fn repair_candidates(&self, broken: &BrokenLink) -> Vec<PathBuf> {
+        let link = &broken.path;
+        if self
+            .sources
+            .get(broken.source)
+            .is_some_and(|source| source.dir == *link)
+        {
+            return vec![]; // A skills root must never be replaced with one skill.
+        }
+        self.candidates_for_path(link)
+    }
+
+    /// Also supports a project selected outside the default workspaces.
+    pub fn candidates_for_path(&self, link: &Path) -> Vec<PathBuf> {
+        let file_only = link.file_name().is_some_and(|n| n == "SKILL.md");
+        let dir = if file_only { link.parent() } else { Some(link) };
+        let Some(name) = dir.and_then(Path::file_name) else {
+            return vec![];
+        };
+        let mut paths = Vec::new();
+        if let Some(files) = self.candidates.get(name) {
+            for file in files {
+                if let Ok(path) = file.canonicalize()
+                    && path == *file
+                    && path.is_file()
+                    && path.file_name().is_some_and(|n| n == "SKILL.md")
+                    && let Some(parent) = path.parent()
+                    && parent.file_name() == Some(name)
+                {
+                    paths.push(if file_only { path } else { parent.to_owned() });
+                }
+            }
+        }
+        paths.sort();
+        paths.dedup();
+        paths
+    }
 }
 
 const DOUBAO: &str = "豆包工作";
@@ -131,29 +185,53 @@ fn doubao_dirs(home: &Path, suffix: &str) -> Vec<PathBuf> {
     found
 }
 
-fn excluded(name: &str) -> bool {
-    matches!(
-        name,
-        "node_modules"
-            | "target"
-            | "dist"
-            | "build"
-            | "vendor"
-            | "venv"
-            | "__pycache__"
-            | "Pods"
-            | "Library"
-    )
+pub fn excluded(name: &str) -> bool {
+    name.starts_with('.')
+        || matches!(
+            name,
+            "cache"
+                | "backup"
+                | "backups"
+                | "node_modules"
+                | "target"
+                | "dist"
+                | "build"
+                | "vendor"
+                | "venv"
+                | "__pycache__"
+                | "Pods"
+                | "Library"
+        )
+}
+
+pub const WORKSPACES: &[&str] = &[
+    "code",
+    "Projects",
+    "Developer",
+    "workspace",
+    "repos",
+    "Documents/GitHub",
+    "Documents/Projects",
+    "src",
+    "dev",
+];
+
+pub fn agent_paths() -> impl Iterator<Item = (&'static str, &'static str)> {
+    PRIMARY
+        .iter()
+        .chain(OPTIONAL)
+        .chain(&[
+            ("GitHub Copilot", ".github/skills"),
+            ("Windsurf", ".windsurf/skills"),
+        ])
+        .copied()
 }
 
 fn project_sources(parent: &Path, hidden: &str, roots: &mut Vec<(String, PathBuf)>) {
-    for &(agent, suffix) in PRIMARY.iter().chain(OPTIONAL).chain(&[
-        ("GitHub Copilot", ".github/skills"),
-        ("Windsurf", ".windsurf/skills"),
-    ]) {
+    for (agent, suffix) in agent_paths() {
         if suffix.split('/').next() == Some(hidden) {
             let skills = parent.join(suffix);
-            if skills.is_dir() {
+            if skills.is_dir() || skills.is_symlink() {
                 roots.push((format!("项目 · {agent}"), skills))
             }
         }
@@ -232,55 +310,137 @@ fn links_to_ancestor(path: &Path, root: &Path) -> bool {
         .any(|dir| dir.canonicalize().is_ok_and(|p| p == target))
 }
 
-fn installations(
-    root: &Path,
-    dir: &Path,
-    depth: usize,
-    budget: &mut usize,
-    paths: &mut Vec<PathBuf>,
-    warnings: &mut Vec<String>,
-) {
-    if *budget == 0 {
-        return;
-    }
-    *budget -= 1;
-    let children = match fs::read_dir(dir) {
-        Ok(children) => children,
-        Err(e) if e.kind() == ErrorKind::NotFound && !dir.is_symlink() => return,
-        Err(e) => {
-            warnings.push(format!("{}：{e}", dir.display()));
-            return;
+struct Installations<'a> {
+    catalog: &'a mut Catalog,
+    seen_broken: &'a mut HashSet<PathBuf>,
+    root: &'a Path,
+    paths: Vec<PathBuf>,
+    budget: usize,
+}
+
+impl Installations<'_> {
+    // Do not infer a dangling target from !exists(): that also covers EACCES
+    // and symbolic-link loops. Never offer to mutate a link through an alias.
+    fn link_target(&mut self, path: &Path, direct: bool) -> Option<fs::Metadata> {
+        match fs::metadata(path) {
+            Ok(meta) => return Some(meta),
+            Err(e) if direct && e.kind() == ErrorKind::NotFound => match fs::read_link(path) {
+                Ok(target) => {
+                    if self.seen_broken.insert(path.to_owned()) {
+                        self.catalog.broken.push(BrokenLink {
+                            source: self.catalog.sources.len(),
+                            path: path.to_owned(),
+                            target,
+                        });
+                    }
+                }
+                Err(e) => self
+                    .catalog
+                    .warnings
+                    .push(format!("{}：{e}", path.display())),
+            },
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => self
+                .catalog
+                .warnings
+                .push(format!("{}：{e}", path.display())),
         }
-    };
-    for child in children {
-        let item = match child {
-            Ok(it) => it,
+        None
+    }
+
+    fn manifest(&mut self, file: PathBuf, direct: bool, bundle: bool) -> bool {
+        let meta = match file.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == ErrorKind::NotFound => return false,
             Err(e) => {
-                warnings.push(format!("{}：{e}", dir.display()));
-                continue;
+                self.catalog
+                    .warnings
+                    .push(format!("{}：{e}", file.display()));
+                return true;
             }
         };
-        let name = item.file_name();
-        let label = name.to_string_lossy();
-        if label.starts_with('.') {
-            continue;
+        if meta.is_symlink() {
+            if !self.link_target(&file, direct).is_some_and(|m| m.is_file()) {
+                return true;
+            }
+        } else if !meta.is_file() {
+            return false;
+        } else if direct
+            && let Ok(canonical) = file.canonicalize()
+            && let Some(name) = canonical.parent().and_then(Path::file_name)
+        {
+            self.catalog
+                .candidates
+                .entry(name.to_owned())
+                .or_default()
+                .push(canonical);
         }
-        let path = item.path();
-        let Ok(kind) = item.file_type() else { continue };
-        if !kind.is_dir() && !kind.is_symlink() {
-            continue;
+        if !bundle {
+            self.paths.push(file);
         }
-        let file = path.join("SKILL.md");
-        if file.is_file() {
-            paths.push(file);
-        } else if (kind.is_symlink() && !path.exists()) || file.is_symlink() {
-            warnings.push(format!("失效链接 · {}", path.display()));
-        } else if depth > 1 && !excluded(&label) && path.is_dir() {
-            if kind.is_symlink() && links_to_ancestor(&path, root) {
-                warnings.push(format!("循环链接 · {}", path.display()));
+        true
+    }
+
+    fn visit(&mut self, dir: &Path, depth: usize, direct: bool, bundle: bool) {
+        if self.budget == 0 {
+            return;
+        }
+        self.budget -= 1;
+        let children = match fs::read_dir(dir) {
+            Ok(children) => children,
+            Err(e) if e.kind() == ErrorKind::NotFound && !dir.is_symlink() => return,
+            Err(e) => {
+                self.catalog
+                    .warnings
+                    .push(format!("{}：{e}", dir.display()));
+                return;
+            }
+        };
+        for child in children {
+            let item = match child {
+                Ok(it) => it,
+                Err(e) => {
+                    self.catalog
+                        .warnings
+                        .push(format!("{}：{e}", dir.display()));
+                    continue;
+                }
+            };
+            let name = item.file_name();
+            let label = name.to_string_lossy();
+            if label.starts_with('.') {
                 continue;
             }
-            installations(root, &path, depth - 1, budget, paths, warnings);
+            let path = item.path();
+            let Ok(kind) = item.file_type() else { continue };
+            if kind.is_symlink() {
+                if !self.link_target(&path, direct).is_some_and(|m| m.is_dir()) || bundle {
+                    continue;
+                }
+            } else if !kind.is_dir() {
+                continue;
+            }
+            let real = direct && kind.is_dir();
+            if self.manifest(path.join("SKILL.md"), real, bundle) || excluded(&label) {
+                continue;
+            }
+            if depth > 1 {
+                if kind.is_symlink() && links_to_ancestor(&path, self.root) {
+                    self.catalog
+                        .warnings
+                        .push(format!("循环链接 · {}", path.display()));
+                    continue;
+                }
+                self.visit(&path, depth - 1, real, false);
+            } else if real && dir == self.root && !bundle && self.budget > 0 {
+                // One extra, fixed layout: <package>/skills/<name>/SKILL.md.
+                // Never recursively walk a package or follow a linked skills tree.
+                self.budget -= 1;
+                let nested = path.join("skills");
+                if nested.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                    self.visit(&nested, 1, true, true);
+                }
+            }
         }
     }
 }
@@ -304,20 +464,20 @@ pub fn scan(home: &Path, extra: &[(String, PathBuf)]) -> Catalog {
             }
         }
         let default_dir = home.join(path);
-        if !default_dir.is_dir() {
-            if let Some((_, dir)) = extra
+        if !default_dir.is_dir()
+            && !default_dir.is_symlink()
+            && let Some((_, dir)) = extra
                 .iter()
                 .find(|(n, dir)| n == name && home.join(dir).is_dir())
-            {
-                roots.push((name, home.join(dir)));
-                continue;
-            }
+        {
+            roots.push((name, home.join(dir)));
+            continue;
         }
         roots.push((name, default_dir));
     }
     for &(name, path) in OPTIONAL {
         let dir = home.join(path);
-        if dir.is_dir() {
+        if dir.is_dir() || dir.is_symlink() {
             roots.push((name, dir));
         }
     }
@@ -356,17 +516,7 @@ pub fn scan(home: &Path, extra: &[(String, PathBuf)]) -> Catalog {
         }
     }
     let mut budget = 8000;
-    for folder in [
-        "code",
-        "Projects",
-        "Developer",
-        "workspace",
-        "repos",
-        "Documents/GitHub",
-        "Documents/Projects",
-        "src",
-        "dev",
-    ] {
+    for folder in WORKSPACES {
         discover(&home.join(folder), 7, None, &mut discovered, &mut budget);
     }
     if budget == 0 {
@@ -396,6 +546,7 @@ pub fn scan(home: &Path, extra: &[(String, PathBuf)]) -> Catalog {
     let mut files = HashMap::new();
     let mut seen_roots = HashSet::new();
     let mut seen_installations = HashSet::new();
+    let mut seen_broken = HashSet::new();
     for (name, dir, recursive) in standard
         .chain(named)
         .chain(manual)
@@ -406,27 +557,38 @@ pub fn scan(home: &Path, extra: &[(String, PathBuf)]) -> Catalog {
             continue;
         }
         let index = catalog.sources.len();
-        let mut paths = Vec::new();
-        let direct = dir.join("SKILL.md");
-        if recursive && direct.is_file() {
-            paths.push(direct);
-        } else {
-            let mut budget = 12000;
-            installations(
-                &dir,
-                &dir,
-                if recursive { 16 } else { 1 },
-                &mut budget,
-                &mut paths,
-                &mut catalog.warnings,
-            );
-            if budget == 0 {
-                catalog
-                    .warnings
-                    .push(format!("目录数量达到上限 · {}", dir.display()));
-            }
+        let previous_broken = catalog.broken.len();
+        let mut scan = Installations {
+            root: &dir,
+            catalog: &mut catalog,
+            seen_broken: &mut seen_broken,
+            paths: Vec::new(),
+            budget: 12000,
+        };
+        let alias = dir
+            .ancestors()
+            .skip(1)
+            .take_while(|p| p.starts_with(&home))
+            .any(Path::is_symlink);
+        let link = dir.is_symlink();
+        let direct = !link && !alias;
+        if (!link
+            || scan
+                .link_target(&dir, !alias)
+                .is_some_and(|meta| meta.is_dir()))
+            && (!recursive || !scan.manifest(dir.join("SKILL.md"), direct, false))
+        {
+            scan.visit(&dir, if recursive { 16 } else { 1 }, direct, false);
         }
-        if name.starts_with("本地仓库 ·") && paths.iter().all(|p| seen_installations.contains(p))
+        let mut paths = scan.paths;
+        if scan.budget == 0 {
+            catalog
+                .warnings
+                .push(format!("目录数量达到上限 · {}", dir.display()));
+        }
+        if name.starts_with("本地仓库 ·")
+            && previous_broken == catalog.broken.len()
+            && paths.iter().all(|p| seen_installations.contains(p))
         {
             continue;
         }
@@ -462,6 +624,9 @@ pub fn scan(home: &Path, extra: &[(String, PathBuf)]) -> Catalog {
             catalog.sources[index].count += 1;
         }
     }
+    catalog
+        .broken
+        .sort_by(|a, b| (a.source, &a.path).cmp(&(b.source, &b.path)));
     catalog
 }
 
@@ -522,6 +687,139 @@ mod tests {
         assert_eq!(catalog.sources[*i].count, 1);
         assert_eq!(path, &alias.join("SKILL.md"));
         assert_eq!(entry.refs[1].1, original);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reports_actual_links_and_matches_only_real_same_named_manifests() -> std::io::Result<()> {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir()?;
+        let home = temp.path();
+        let root = home.join(".qoderwork/skills");
+        let nested = skill(&root, "ljg-skills/skills/ljg-writes");
+        let dir_link = root.join("ljg-writes");
+        let target = Path::new("../old/ljg-writes");
+        symlink(target, &dir_link)?;
+
+        let file_link = home.join(".qoder-cn/skills/ljg-writes/SKILL.md");
+        fs::create_dir_all(file_link.parent().unwrap())?;
+        symlink("old.md", &file_link)?;
+        skill(&root, "ljg-writes-v2");
+        for folder in [
+            ".skilldeck-backup-1-3",
+            "node_modules",
+            "cache",
+            "dist",
+            "backup",
+        ] {
+            skill(&root.join(folder), "skills/ljg-writes");
+        }
+        let outside = home.join("unrelated");
+        skill(&outside, "skills/ljg-writes");
+        symlink(&outside, root.join("link-to-package"))?;
+        fs::create_dir(root.join("package"))?;
+        symlink(outside.join("skills"), root.join("package/skills"))?;
+        symlink("gone", root.join(".skilldeck-backup-1-4"))?;
+
+        let c = scan(home, &[]);
+        assert!(c.warnings.is_empty());
+        assert_eq!(c.broken.len(), 2);
+        assert_eq!(c.entries.len(), 1);
+        assert_eq!(c.entries[0].name, "ljg-writes-v2");
+        let dir = &c.broken[0];
+        assert_eq!(dir.path, dir_link);
+        assert_eq!(dir.target, target);
+        assert_eq!(c.sources[dir.source].name, "QoderWork");
+        assert_eq!(
+            c.repair_candidates(dir),
+            [nested.parent().unwrap().canonicalize()?]
+        );
+        let file = &c.broken[1];
+        assert_eq!(file.path, file_link);
+        assert_eq!(file.target, Path::new("old.md"));
+        assert_eq!(c.sources[file.source].name, "Qoder CN");
+        assert_eq!(c.repair_candidates(file), [nested.canonicalize()?]);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preserves_ambiguous_repairs_and_deduplicates_overlapping_sources() -> std::io::Result<()> {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir()?;
+        let home = temp.path();
+        let root = home.join("skills");
+        let nested = root.join("a/skills");
+        fs::create_dir_all(&nested)?;
+        symlink("missing", nested.join("demo"))?;
+        let first = skill(&root, "b/skills/demo");
+        let second = skill(&root, "c/skills/demo");
+        symlink(first.parent().unwrap(), root.join("alias"))?;
+        let c = scan(
+            home,
+            &[
+                ("extra".into(), nested),
+                ("single".into(), first.parent().unwrap().into()),
+            ],
+        );
+        assert!(c.warnings.is_empty());
+        assert_eq!(c.broken.len(), 1);
+        assert_eq!(c.sources[c.broken[0].source].name, "extra");
+        assert_eq!(
+            c.repair_candidates(&c.broken[0]),
+            [
+                first.parent().unwrap().canonicalize()?,
+                second.parent().unwrap().canonicalize()?,
+            ]
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loops_valid_links_and_links_through_aliases_are_not_cleanup_targets() -> std::io::Result<()>
+    {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join(".codex/skills");
+        fs::create_dir_all(&root)?;
+        let outside = temp.path().join("outside");
+        fs::create_dir(&outside)?;
+        symlink("gone", outside.join("SKILL.md"))?;
+        symlink(&outside, root.join("alias"))?;
+        symlink("loop", root.join("loop"))?;
+        fs::write(root.join("notes.txt"), "")?;
+        symlink("notes.txt", root.join("shortcut"))?;
+        fs::create_dir(root.join("group"))?;
+        symlink(&outside, root.join("group/SKILL.md"))?;
+        let c = scan(temp.path(), &[]);
+        assert!(c.broken.is_empty());
+        assert_eq!(c.warnings.len(), 1);
+        assert!(c.warnings[0].contains("loop"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_agent_root_is_reported_but_never_matched_to_a_single_skill() -> std::io::Result<()>
+    {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir()?;
+        let home = temp.path();
+        skill(&home.join(".codex/skills"), "skills");
+        for agent in [".qoder", ".kiro", "code/project/.github"] {
+            let dir = home.join(agent);
+            fs::create_dir_all(&dir)?;
+            symlink("old-skills", dir.join("skills"))?;
+        }
+        let c = scan(home, &[]);
+        assert!(c.warnings.is_empty());
+        assert_eq!(c.broken.len(), 3);
+        for link in &c.broken {
+            assert_eq!(link.path, c.sources[link.source].dir);
+            assert!(c.repair_candidates(link).is_empty());
+        }
+        Ok(())
     }
 
     #[test]
