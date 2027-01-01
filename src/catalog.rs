@@ -4,7 +4,7 @@
 //! Doubao Work supports profile directories up to two levels below its macOS
 //! and Windows data locations, as well as manually associated skill folders.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -131,15 +131,44 @@ fn doubao_dirs(home: &Path, suffix: &str) -> Vec<PathBuf> {
     found
 }
 
-// Look only in local project and plugin trees. Never descend through symlinks.
+fn excluded(name: &str) -> bool {
+    matches!(
+        name,
+        "node_modules"
+            | "target"
+            | "dist"
+            | "build"
+            | "vendor"
+            | "venv"
+            | "__pycache__"
+            | "Pods"
+            | "Library"
+    )
+}
+
+fn project_sources(parent: &Path, hidden: &str, roots: &mut Vec<(String, PathBuf)>) {
+    for &(agent, suffix) in PRIMARY.iter().chain(OPTIONAL).chain(&[
+        ("GitHub Copilot", ".github/skills"),
+        ("Windsurf", ".windsurf/skills"),
+    ]) {
+        if suffix.split('/').next() == Some(hidden) {
+            let skills = parent.join(suffix);
+            if skills.is_dir() {
+                roots.push((format!("项目 · {agent}"), skills))
+            }
+        }
+    }
+}
+
+// Find roots in workspaces without following arbitrary project symlinks.
 fn discover(
     dir: &Path,
     depth: usize,
-    plugins: bool,
+    plugin: Option<&str>,
     roots: &mut Vec<(String, PathBuf)>,
     budget: &mut usize,
 ) {
-    if depth == 0 || *budget == 0 || dir.is_symlink() {
+    if depth == 0 || *budget == 0 {
         return;
     }
     *budget -= 1;
@@ -148,75 +177,110 @@ fn discover(
         if *budget == 0 {
             break;
         }
-        if !plugins && item.file_name() == "SKILL.md" && item.path().is_file() {
+        let name = item.file_name();
+        let label = name.to_string_lossy();
+        if label == "SKILL.md" && plugin.is_none() && item.path().is_file() {
             if let Some(parent) = dir.parent() {
                 let label = parent.file_name().unwrap_or_default().to_string_lossy();
                 roots.push((format!("本地仓库 · {label}"), parent.to_path_buf()));
             }
             continue;
         }
-        if !item.file_type().is_ok_and(|t| t.is_dir()) {
+        let Ok(kind) = item.file_type() else { continue };
+        if !kind.is_dir() && !kind.is_symlink() {
             continue;
         }
         let path = item.path();
-        let name = item.file_name();
-        let label = name.to_string_lossy();
-        if label == "skills"
-            && !plugins
-            && path.read_dir().is_ok_and(|mut items| {
-                items.any(|e| e.is_ok_and(|x| x.path().join("SKILL.md").is_file()))
-            })
-        {
-            roots.push((
-                format!(
-                    "本地仓库 · {}",
-                    dir.file_name().unwrap_or_default().to_string_lossy()
-                ),
-                path.clone(),
-            ));
-        }
-        if label == "skills" && plugins {
-            roots.push(("Codex 插件".into(), path));
-        } else if label.starts_with('.') {
-            if let Some((agent, _)) = PRIMARY.iter().chain(OPTIONAL).find(|(_, p)| {
-                p.split('/').next() == Some(label.as_ref()) && p.ends_with("/skills")
-            }) {
-                let skills = path.join("skills");
-                if skills.is_dir() {
-                    roots.push((format!("项目 · {agent}"), skills))
-                }
+        if label.starts_with('.') {
+            if plugin.is_none() {
+                project_sources(dir, &label, roots);
             }
-        } else if !matches!(
-            label.as_ref(),
-            "node_modules"
-                | "target"
-                | "dist"
-                | "build"
-                | "vendor"
-                | "venv"
-                | "__pycache__"
-                | "Pods"
-                | "Library"
-        ) {
-            discover(&path, depth - 1, plugins, roots, budget)
+            continue;
+        }
+        if label == "skills" {
+            if let Some(name) = plugin {
+                roots.push((name.to_owned(), path));
+                continue;
+            }
+            if path.read_dir().is_ok_and(|mut items| {
+                items.any(|e| e.is_ok_and(|x| x.path().join("SKILL.md").is_file()))
+            }) {
+                roots.push((
+                    format!(
+                        "本地仓库 · {}",
+                        dir.file_name().unwrap_or_default().to_string_lossy()
+                    ),
+                    path.clone(),
+                ));
+            }
+        }
+        if kind.is_dir() && !excluded(&label) {
+            discover(&path, depth - 1, plugin, roots, budget)
         }
     }
 }
-fn nested(dir: &Path, depth: usize, paths: &mut Vec<PathBuf>) {
-    if depth == 0 {
+
+// Explicit trees may have several aliases to one folder. Only links that
+// re-enter a current ancestor are cycles. Sibling aliases remain distinct.
+fn links_to_ancestor(path: &Path, root: &Path) -> bool {
+    let Ok(target) = path.canonicalize() else {
+        return true;
+    };
+    path.ancestors()
+        .skip(1)
+        .take_while(|dir| dir.starts_with(root))
+        .any(|dir| dir.canonicalize().is_ok_and(|p| p == target))
+}
+
+fn installations(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    budget: &mut usize,
+    paths: &mut Vec<PathBuf>,
+    warnings: &mut Vec<String>,
+) {
+    if *budget == 0 {
         return;
     }
-    if let Ok(items) = fs::read_dir(dir) {
-        for item in items.flatten() {
-            if item.file_name().to_string_lossy().starts_with('.') {
+    *budget -= 1;
+    let children = match fs::read_dir(dir) {
+        Ok(children) => children,
+        Err(e) if e.kind() == ErrorKind::NotFound && !dir.is_symlink() => return,
+        Err(e) => {
+            warnings.push(format!("{}：{e}", dir.display()));
+            return;
+        }
+    };
+    for child in children {
+        let item = match child {
+            Ok(it) => it,
+            Err(e) => {
+                warnings.push(format!("{}：{e}", dir.display()));
                 continue;
             }
-            let file = item.path().join("SKILL.md");
-            if file.is_file() {
-                paths.push(file)
-            } else if item.file_type().is_ok_and(|t| t.is_dir()) {
-                nested(&item.path(), depth - 1, paths)
+        };
+        let name = item.file_name();
+        let label = name.to_string_lossy();
+        if label.starts_with('.') {
+            continue;
+        }
+        let path = item.path();
+        let Ok(kind) = item.file_type() else { continue };
+        if !kind.is_dir() && !kind.is_symlink() {
+            continue;
+        }
+        let file = path.join("SKILL.md");
+        if file.is_file() {
+            paths.push(file);
+        } else if (kind.is_symlink() && !path.exists()) || file.is_symlink() {
+            warnings.push(format!("失效链接 · {}", path.display()));
+        } else if depth > 1 && !excluded(&label) && path.is_dir() {
+            if kind.is_symlink() && links_to_ancestor(&path, root) {
+                warnings.push(format!("循环链接 · {}", path.display()));
+                continue;
             }
+            installations(root, &path, depth - 1, budget, paths, warnings);
         }
     }
 }
@@ -257,24 +321,40 @@ pub fn scan(home: &Path, extra: &[(String, PathBuf)]) -> Catalog {
             roots.push((name, dir));
         }
     }
-    roots.extend(
-        extra
-            .iter()
-            .map(|(name, dir)| (name.as_str(), home.join(dir))),
-    );
-
     let mut discovered = vec![];
     let system = home.join(".codex/skills/.system");
     if system.is_dir() {
         discovered.push(("Codex 内置".into(), system));
     }
-    discover(
-        &home.join(".codex/plugins/cache"),
-        6,
-        true,
-        &mut discovered,
-        &mut 3000,
-    );
+    for (name, folder) in [
+        ("Codex 插件", ".codex/plugins/cache"),
+        ("Claude 插件", ".claude/plugins/cache"),
+    ] {
+        let mut budget = 3000;
+        discover(
+            &home.join(folder),
+            8,
+            Some(name),
+            &mut discovered,
+            &mut budget,
+        );
+        if budget == 0 {
+            catalog.warnings.push(format!("{name}目录数量达到上限"));
+        }
+    }
+    let mut repositories = vec![];
+    for folder in [
+        "skills",
+        ".skills",
+        "agent-skills",
+        "AgentSkills",
+        ".config/skills",
+    ] {
+        let dir = home.join(folder);
+        if dir.is_dir() {
+            repositories.push((format!("本地仓库 · {folder}"), dir));
+        }
+    }
     let mut budget = 8000;
     for folder in [
         "code",
@@ -283,8 +363,11 @@ pub fn scan(home: &Path, extra: &[(String, PathBuf)]) -> Catalog {
         "workspace",
         "repos",
         "Documents/GitHub",
+        "Documents/Projects",
+        "src",
+        "dev",
     ] {
-        discover(&home.join(folder), 6, false, &mut discovered, &mut budget);
+        discover(&home.join(folder), 7, None, &mut discovered, &mut budget);
     }
     if budget == 0 {
         catalog
@@ -293,58 +376,70 @@ pub fn scan(home: &Path, extra: &[(String, PathBuf)]) -> Catalog {
     }
     discovered.sort();
     discovered.dedup();
-    roots.extend(
-        discovered
-            .iter()
-            .map(|(name, p)| (name.as_str(), p.clone())),
-    );
+    // A known Agent owns its installation even when an overlapping custom
+    // directory also finds it. Never deduplicate by resolved path here.
+    let standard = roots.into_iter().map(|(name, dir)| (name, dir, false));
+    let named = discovered
+        .iter()
+        .filter(|(n, _)| !n.starts_with("本地仓库 ·"))
+        .map(|(name, dir)| (name.as_str(), dir.clone(), true));
+    let manual = extra
+        .iter()
+        .map(|(name, dir)| (name.as_str(), home.join(dir), true));
+    let repos = repositories
+        .iter()
+        .map(|(name, dir)| (name.as_str(), dir.clone(), true));
+    let local = discovered
+        .iter()
+        .filter(|(n, _)| n.starts_with("本地仓库 ·"))
+        .map(|(name, dir)| (name.as_str(), dir.clone(), false));
     let mut files = HashMap::new();
-    for (name, dir) in roots {
-        if catalog.sources.iter().any(|s| s.dir == dir) {
+    let mut seen_roots = HashSet::new();
+    let mut seen_installations = HashSet::new();
+    for (name, dir, recursive) in standard
+        .chain(named)
+        .chain(manual)
+        .chain(repos)
+        .chain(local)
+    {
+        if !seen_roots.insert(dir.clone()) {
             continue;
         }
         let index = catalog.sources.len();
-        catalog.sources.push(Source {
-            name: name.to_owned(),
-            dir: dir.clone(),
-            count: 0,
-        });
-        let children = match fs::read_dir(&dir) {
-            Ok(children) => children,
-            Err(e) if e.kind() == ErrorKind::NotFound => continue,
-            Err(e) => {
-                catalog.warnings.push(format!("{}：{e}", dir.display()));
-                continue;
-            }
-        };
         let mut paths = Vec::new();
-        for child in children {
-            match child {
-                Ok(item) if !item.file_name().to_string_lossy().starts_with('.') => {
-                    let file = item.path().join("SKILL.md");
-                    if file.is_file() {
-                        paths.push(file);
-                    } else if item.file_type().is_ok_and(|t| t.is_symlink())
-                        && !item.path().exists()
-                        || file.is_symlink()
-                    {
-                        catalog
-                            .warnings
-                            .push(format!("失效链接 · {}", item.path().display()))
-                    } else if extra
-                        .iter()
-                        .any(|(label, root)| root == &dir && name == label)
-                        && item.file_type().is_ok_and(|t| t.is_dir())
-                    {
-                        nested(&item.path(), 4, &mut paths)
-                    }
-                }
-                Ok(_) => {}
-                Err(e) => catalog.warnings.push(format!("{}：{e}", dir.display())),
+        let direct = dir.join("SKILL.md");
+        if recursive && direct.is_file() {
+            paths.push(direct);
+        } else {
+            let mut budget = 12000;
+            installations(
+                &dir,
+                &dir,
+                if recursive { 16 } else { 1 },
+                &mut budget,
+                &mut paths,
+                &mut catalog.warnings,
+            );
+            if budget == 0 {
+                catalog
+                    .warnings
+                    .push(format!("目录数量达到上限 · {}", dir.display()));
             }
         }
+        if name.starts_with("本地仓库 ·") && paths.iter().all(|p| seen_installations.contains(p))
+        {
+            continue;
+        }
+        catalog.sources.push(Source {
+            name: name.to_owned(),
+            dir,
+            count: 0,
+        });
         paths.sort();
         for installed in paths {
+            if !seen_installations.insert(installed.clone()) {
+                continue;
+            }
             let path = match installed.canonicalize() {
                 Ok(path) => path,
                 Err(e) => {
@@ -459,5 +554,51 @@ mod tests {
             assert_eq!(catalog.entries.len(), 1);
             assert_eq!(catalog.sources[catalog.entries[0].refs[0].0].name, DOUBAO);
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod coverage {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    #[test]
+    fn deep_tree_alias_cycle_and_overlaps() -> std::io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let home = tmp.path();
+        let tree = home.join("collection");
+        let group = tree.join("one/two/three/four/five/six");
+        let skill = group.join("paper");
+        fs::create_dir_all(&skill)?;
+        fs::write(skill.join("SKILL.md"), "demo")?;
+        symlink(&group, tree.join("other"))?;
+        symlink(&tree, tree.join("cycle"))?;
+        let single = scan(home, &[("single".into(), skill.clone())]);
+        assert_eq!(single.entries.len(), 1);
+        let c = scan(home, &[("extra".into(), tree), ("overlap".into(), skill)]);
+        assert_eq!(c.entries.len(), 1);
+        assert_eq!(c.entries[0].refs.len(), 2);
+        assert_eq!(c.warnings.len(), 1);
+        assert!(c.warnings[0].contains("cycle"));
+        Ok(())
+    }
+    #[test]
+    fn plugin_and_project_root_share_a_skill() -> std::io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let home = tmp.path();
+        let plugins = home.join(".claude/plugins/cache/maker/pkg/v3/skills");
+        fs::create_dir_all(plugins.join("demo"))?;
+        fs::write(plugins.join("demo/SKILL.md"), "")?;
+        let project = home.join("Projects/library/.github");
+        fs::create_dir_all(&project)?;
+        symlink(&plugins, project.join("skills"))?;
+        let c = scan(home, &[]);
+        assert_eq!(c.entries.len(), 1);
+        assert_eq!(c.entries[0].refs.len(), 2);
+        assert!(
+            c.sources
+                .iter()
+                .any(|s| s.name == "项目 · GitHub Copilot" && s.count == 1)
+        );
+        Ok(())
     }
 }

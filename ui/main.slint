@@ -1,5 +1,7 @@
 import { ScrollView, ListView } from "std-widgets.slint";
-export struct MapNode {col:int, id:int, pos:float, title:string, subtitle:string}
+export struct MapNode {col:int, id:int, pos:float, title:string, subtitle:string, badge:string, kind:int, related:bool, cmd:string}
+export struct AtlasLabel {x:float,y:float,span:float,title:string,hub:bool,picked:bool}
+export struct MapBand {nodes:[MapNode], wires:image, height:int}
 export struct SourceRow { id: int, name: string, badge: string, count: string, tint: color, path: string, heading: string }
 export struct SkillRow { id: int, name: string, agent: string, mark: string, tint: color, calls: string, rate: string, ratio: float, trend: image, recent: string, star: bool, upgrade: bool }
 export struct Action { label: string, cmd: string, id: int, style: int }
@@ -19,6 +21,7 @@ export global P {
     out property <color> danger: light ? #af2936 : #ff9696;
     in-out property <string> mono;
     callback act(string,int);
+    callback navigate(string,float,float,float);
 }
 component T inherits Text {
     color: P.fg;
@@ -153,6 +156,205 @@ component Skill inherits Rectangle {
     }
 }
 
+component Station inherits Rectangle {
+    in property <MapNode> data;
+    in property <bool> detail;
+    property <color> tone: data.kind == 1 ? (P.light ? #1875ad : #68bfff) : data.kind == 2 ? (P.light ? #7046b7 : #c3a1ff) : data.kind == 3 ? P.warn : P.accent;
+    border-radius: 8px; border-width:1px;
+    border-color: hot.has-hover ? tone : (data.col==2 && !detail) ? P.accent.transparentize(57%) : P.line;
+    background: hot.has-hover ? P.hi : (data.col==2 && !detail) ? P.sel : P.card;
+    Rectangle {x:0px; width:3px; height:parent.height - 19px; border-radius:2px;
+        background:root.data.col==1 && !root.data.related ? P.line : root.tone;}
+    HorizontalLayout {padding-left:12px; padding-right:10px; spacing:5px;
+        VerticalLayout {padding-top:3px;padding-bottom:3px;
+            T {text:root.data.title; font-family:P.mono; font-weight:650; font-size:12px;
+               color:root.data.col==2 && !root.detail ? P.accent : P.fg; horizontal-stretch:1;}
+            T {text:root.data.subtitle; color:P.muted;font-size:11px;horizontal-stretch:1;}
+        }
+        if root.data.badge != "": T {text:root.data.badge;font-size:11px;
+            color:root.detail ? root.tone : root.data.related ? root.tone : P.muted; }
+    }
+    accessible-role: button; accessible-label:data.title + " " + data.subtitle;
+    hot := TouchArea {mouse-cursor:pointer;clicked=>{P.act(root.data.cmd,root.data.id);}}
+}
+component FlowBand inherits Rectangle {
+    in property <MapBand> band;
+    height: band.height * 1px;
+    area := Rectangle {
+        x:14px; width:parent.width - 28px;
+        Image {source:root.band.wires;image-fit:fill;width:parent.width;height:parent.height;}
+        for n in root.band.nodes: Station {
+            data:n;
+            x:area.width * (n.col==0 ? 0 : n.col==1 ? 0.345 : 0.76);
+            width:area.width * (n.col==0 ? 0.23 : n.col==1 ? 0.31 : 0.24);
+            height: n.col == 1 ? 43px : 44px;
+            y:area.height * n.pos - self.height/2;
+        }
+    }
+}
+component Inspector inherits Rectangle {
+    in property <[MapNode]> refs;
+    in property <[MapNode]> peers;
+    in property <MapNode> hub;
+    in property <string> path;
+    in property <int> epoch;
+    changed epoch => { left-list.content-y=0px;right-list.content-y=0px; }
+    property <length> lane: self.width * 0.295;
+    property <length> gap: self.width * 0.045;
+    T {x:16px;y:0px; height:44px; text:"安装入口  ·  " + root.refs.length; font-weight:650;}
+    T {x:parent.width - root.lane;y:0px; height:44px; text:"技能引用  ·  " + root.peers.length; font-weight:650;}
+    Rectangle { x:root.lane + 15px; width:1px; y:min(69px,root.height/2); height:max(root.height/2,min(root.height - 20px,69px + (root.refs.length - 1)*58px)) - self.y + 1px; background:P.line;}
+    if root.peers.length>0: Rectangle {x:root.width - root.lane - 16px; width:1px; y:min(69px,root.height/2); height:max(root.height/2,min(root.height - 20px,69px + (root.peers.length - 1)*58px)) - self.y + 1px; background:P.line;}
+    left-list := ListView {
+        x:12px;y:44px;width:root.lane + 6px; height:parent.height - 56px;
+        for n in root.refs: Rectangle {height:58px;
+            Rectangle {x:parent.width - 15px;width:15px;height:1px;y:25px;background:n.kind==1 ? #66bffd : P.accent;}
+            Station {data:n;detail:true;height:51px; width:parent.width - 15px;x:0px;y:0px;}
+        }
+    }
+    right-list := ListView {
+        x:parent.width - root.lane - 18px;y:44px;width:root.lane + 6px;height:parent.height - 56px;
+        for n in root.peers: Rectangle {height:58px;
+            Rectangle {x:0px;width:15px;height:1px;y:25px;background:n.kind==2 ? #ae86e8 : P.warn;}
+            Station {data:n;detail:true;height:51px; width:parent.width - 15px;x:15px;y:0px;}
+        }
+    }
+    if root.peers.length==0: Text {y:55px;height:40px;x:parent.width - root.lane; width:root.lane - 18px; text:"未发现可解析的技能引用";color:P.muted;wrap:word-wrap;font-size:12px;horizontal-alignment:center;vertical-alignment:center;}
+    Rectangle {x:root.lane + 15px; width:root.gap - 5px; height:2px; background:P.accent;}
+    if root.peers.length>0: Rectangle {x:root.width - root.lane - root.gap - 10px; width:root.gap - 5px; height:2px; background:#ae86e8;}
+    Rectangle {
+        width:parent.width - (root.lane + root.gap + 10px)*2;
+        height:min(330px,parent.height - 20px);
+        border-radius:14px; border-width:1px; border-color:P.accent.transparentize(40%); background:P.card;
+        VerticalLayout {padding:16px;spacing:8px;
+            T {text:"SKILL  /  实体";font-family:P.mono;color:P.accent; font-size:11px;height:18px;}
+            T {text:root.hub.title;font-size:18px;font-weight:700;height:29px;}
+            T {text:root.hub.subtitle;font-size:12px;color:P.muted;height:20px;}
+            Rectangle {height:1px;background:P.line;}
+            ScrollView {
+                content-width:self.visible-width;
+                Text {text:root.path;color:P.fg;font-size:12px; font-family:P.mono;wrap:char-wrap;
+                    width:parent.width; height:self.preferred-height; y:0px;}
+            }
+            Key {label:"路径与安装详情";cmd:"map-node";arg:root.hub.id;style:2;height:34px;}
+            HorizontalLayout {height:32px;spacing:6px;
+                Key {label:"实体目录";cmd:"map-repo";arg:root.hub.id;style:1;}
+                Key {label:"管理技能";cmd:"detail";arg:root.hub.id;style:1;}
+            }
+        }
+    }
+}
+
+component Atlas inherits Rectangle {
+    in property <image> chart;
+    in property <image> overlay;
+    in property <[AtlasLabel]> labels;
+    in property <[MapNode]> peers;
+    in property <MapNode> skill;
+    in property <string> summary;
+    in property <string> hint;
+    in property <int> zoom;
+    in property <int> matches;
+    property <bool> pinned: skill.id>=0;
+    background:P.light ? #fafbfc : #111417;
+    canvas := Rectangle {
+        x:1px;y:1px;height:parent.height - 50px;width:parent.width - (root.pinned ? panel.width + 2px : 2px);
+        clip:true;
+        changed width => {P.navigate("resize",self.width/1px,self.height/1px,0);}
+        changed height => {P.navigate("resize",self.width/1px,self.height/1px,0);}
+        Image {source:root.chart;image-fit:fill;width:parent.width;height:parent.height;opacity:root.pinned ? 0.12 : root.hint!="" ? 0.64 : 1;}
+        Image {source:root.overlay;image-fit:fill;width:parent.width;height:parent.height;}
+        for item in root.labels: Rectangle {
+            x:canvas.width * item.x - self.width/2;y:canvas.height * item.y - self.height/2;
+            width:item.span*1px; height:20px;
+            background:item.picked ? P.accent : P.light ? #ffffffef : #14171bef;
+            border-radius:5px; border-width:1px;
+            border-color:item.picked ? P.accent : item.hub ? P.warn.transparentize(62%) : P.line;
+            T {width:parent.width - 6px;text:item.title;font-size:11px;font-weight:600;
+                color:item.picked ? P.ink : item.hub ? P.warn : P.fg; font-family:P.mono; horizontal-alignment:center;}
+        }
+        hit := TouchArea {
+            property <length> last-x;
+            property <length> last-y;
+            property <bool> dragged;
+            mouse-cursor: self.pressed ? grabbing : root.hint!="" ? pointer : root.zoom>100 ? grab : default;
+            changed has-hover => {if (!self.has-hover) {P.navigate("hover",-1,-1,0);}}
+            pointer-event(e) => {
+                if e.kind==PointerEventKind.down && e.button==PointerEventButton.left {
+                    self.last-x=self.mouse-x;
+                    self.last-y=self.mouse-y;
+                    self.dragged=false;
+                } else if e.kind==PointerEventKind.move && !self.pressed {
+                    P.navigate("hover",self.mouse-x/self.width,self.mouse-y/self.height,0);
+                }
+            }
+            moved => {
+                if self.pressed {
+                    if self.dragged || abs(self.mouse-x - self.last-x)+abs(self.mouse-y - self.last-y)>3px {
+                        self.dragged=true;
+                        P.navigate("pan",(self.mouse-x - self.last-x)/self.width,(self.mouse-y - self.last-y)/self.height,0);
+                        self.last-x=self.mouse-x;
+                        self.last-y=self.mouse-y;
+                    }
+                }
+            }
+            clicked=>{if !self.dragged {P.navigate("select",self.mouse-x/self.width,self.mouse-y/self.height,0);}}
+            scroll-event(e) => {
+                P.navigate("zoom",self.mouse-x/self.width,self.mouse-y/self.height,max(-0.55,min(0.55,e.delta-y/190px)));
+                accept
+            }
+        }
+        if root.hint != "": Rectangle {
+            x:clamp(hit.mouse-x + 12px,3px,canvas.width - self.width - 3px);
+            y:hit.mouse-y>48px ? hit.mouse-y - 42px : hit.mouse-y + 12px;
+            width:min(canvas.width - 8px,tip.preferred-width + 23px);height:30px;
+            background:P.card;border-radius:6px;border-color:P.accent;border-width:1px;
+            tip := T {text:root.hint; color:P.fg;font-size:12px;width:parent.width - 18px;horizontal-alignment:center;}
+        }
+    }
+    panel := Rectangle {
+        visible:root.pinned; x:root.width - self.width - 1px;y:0px;width:min(266px,root.width * 0.315);height:root.height - 48px;
+        background:P.card;
+        Rectangle {x:0px;width:1px;background:P.line;}
+        VerticalLayout { padding:12px; spacing:8px;
+            HorizontalLayout {height:29px;
+                T {text:root.skill.title; font-family:P.mono;font-weight:700;font-size:14px;horizontal-stretch:1;}
+                Key {label:"×";cmd:"atlas-clear";size:18px;width:30px;height:28px;}
+            }
+            Text {text:root.skill.subtitle;wrap:char-wrap;color:P.muted;font-size:11px;
+                max-height:52px;overflow:elide;font-family:P.mono;}
+            Rectangle {height:1px;background:P.line;}
+            T {text:"相连节点  ·  "+root.peers.length+" 条连线";font-size:12px;color:P.muted;height:20px;}
+            list := ListView {
+                in property<int> current:root.skill.col;
+                changed current=>{self.content-y=0px;}
+                for n in root.peers: Rectangle {height:32px; border-radius:5px;
+                    background:mouse.has-hover ? P.hi : transparent;
+                    HorizontalLayout {padding-left:3px;padding-right:5px;spacing:5px;
+                        T {text:n.badge;color:n.kind==1 ? (P.light ? #0872b5 : #56c4ff) : n.kind==2 ? (P.light ? #7038b4 : #c18aff) : n.kind==3 ? P.warn : P.accent; width:49px; font-size:11px;}
+                        T {text:n.title;horizontal-stretch:1;font-size:12px;}
+                    }
+                    mouse:=TouchArea {mouse-cursor:pointer;
+                        changed has-hover => {P.navigate("peer",0,0,self.has-hover ? n.id : -1);}
+                        clicked=>{P.act("atlas-jump",n.id);}
+                    }
+                }
+            }
+            Key {label:root.skill.badge;cmd:root.skill.cmd;arg:root.skill.id;style:2;height:32px;}
+        }
+    }
+    Rectangle {x:0px;y:parent.height - 49px;height:1px;background:P.line;}
+    HorizontalLayout {x:13px;y:parent.height - 48px;width:parent.width - 26px;height:48px; padding-top:9px;padding-bottom:9px;spacing:6px;
+        T {text:root.summary;color:P.fg;font-size:12px;font-weight:600;}
+        if root.matches>0: Key {label:root.matches==1 ? "重新定位" : "下一处 ›";cmd:"atlas-next";width:76px;style:1;size:12px;}
+        T {text:root.width>820px ? "滚轮缩放  ·  拖动平移  ·  点击节点追踪连线" : "滚轮缩放  ·  点击追踪";font-size:12px;color:P.muted;horizontal-alignment:center;horizontal-stretch:1;}
+        Key {label:"−";cmd:"atlas-zoom";arg:-1;style:1;width:32px;size:16px;}
+        T {text:root.zoom+"%";color:P.muted;font-family:P.mono;font-size:12px;width:55px;horizontal-alignment:center;}
+        Key {label:"＋";cmd:"atlas-zoom";arg:1;style:1;width:32px;size:15px;}
+        Key {label:"回到全图";cmd:"atlas-reset";width:86px;style:1;size:12px;}
+    }
+}
+
 export component AppWindow inherits Window {
     title: "SkillDeck"; icon: @image-url("SkillDeck-Cat.png");
     preferred-width: 1340px; preferred-height: 860px; min-width: 1020px; min-height: 650px;
@@ -177,8 +379,29 @@ export component AppWindow inherits Window {
     in property <bool> native-mode;
     in property <image> ridge;
     in property <image> graph;
-    in property <image> network;
-    in property <[MapNode]> nodes;
+    in property <[MapBand]> bands;
+    in property <bool> overview;
+    in property <bool> map-empty;
+    in property <bool> can-step;
+    in property <image> atlas-image;
+    in property <image> atlas-overlay;
+    in property <MapNode> atlas-skill;
+    in property <string> atlas-caption;
+    in property <[AtlasLabel]> atlas-labels;
+    in property <[MapNode]> atlas-peers;
+    in property <int> atlas-zoom;
+    in property <string> atlas-hint;
+    in property <int> atlas-matches;
+    private property <int> list-cols: root.grid && root.view < 2 ? (root.width >= 1240px ? 3 : 2) : 1;
+    private property <length> list-step: root.list-cols > 1 ? 158px : 62px;
+    in property <int> focus-id: -1;
+    in property <string> map-scope;
+    in property <[MapNode]> map-refs;
+    in property <[MapNode]> map-peers;
+    in property <MapNode> map-center;
+    private property <int> reset-epoch;
+    private property <int> detail-epoch;
+    public function reset-inspector() {detail-epoch+=1;}
     in property <string> graph-caption;
     in-out property <string> query;
     in property <string> dialog;
@@ -186,7 +409,7 @@ export component AppWindow inherits Window {
     in property <image> chart;
     in property <[Action]> actions;
     callback search(string);
-    public function reset-scroll() { scroller.content-y = 0px; }
+    public function reset-scroll() { reset-epoch+=1; }
     sidebar := Rectangle {
         x: 0; y: 0; height: root.height; width: 210px; background: P.side;
         Rectangle { width: 1px; x: parent.width - 1px; background: P.line; }
@@ -228,7 +451,7 @@ export component AppWindow inherits Window {
                 width: min(290px, root.width * 0.22); height: 36px; border-radius: 7px; background: P.card;
                 border-width: 1px; border-color: entry.has-focus ? P.accent : P.line;
                 Image {x:11px; width:16px; height:16px; source:@image-url("search.svg");}
-                if root.query == "": T {x:34px; text:"搜索技能、能力或来源…"; color:P.muted;}
+                if root.query == "": T {x:34px; text:root.view==4 && root.overview && root.focus-id<0 ? "在全图中定位技能或来源…" : "搜索技能、能力或来源…"; color:P.muted;}
                 entry := TextInput {
                     x: 34px; width: parent.width - 62px; height: parent.height; vertical-alignment:center;
                     color: P.fg; selection-background-color:P.accent; selection-foreground-color:P.ink;
@@ -255,9 +478,16 @@ export component AppWindow inherits Window {
             }
             Key {x:parent.width - 119px; y:13px; width:102px; height:31px; label:root.span+"  ▾"; style:1; cmd:"period"; size:12px;}
         }
-        HorizontalLayout {height:62px; padding-top:15px; padding-bottom:14px; spacing:4px;
+        if root.view==4 && root.focus-id>=0: HorizontalLayout {height:62px;padding-top:14px;padding-bottom:14px;spacing:10px;
+            Key {label:root.can-step ? "‹  上一级" : "‹  图谱";cmd:"map-back";style:1;width:82px;}
+            T {text:root.map-center.title; font-weight:650;horizontal-stretch:1;}
+            if root.can-step: Key {label:"返回图谱";cmd:"map-list";style:1;width:94px;}
+        }
+        if root.view!=4 || root.focus-id<0: HorizontalLayout {height:62px; padding-top:15px; padding-bottom:14px; spacing:4px;
             for tab[idx] in root.tabs: Key {label:tab; arg:idx; horizontal-stretch:0; cmd:"tab"; selected:root.current-tab == idx; height:32px; size:12px;}
             Rectangle {horizontal-stretch: 1;}
+            if root.view==4: Key {label:"全景图";cmd:"map-mode";arg:1;selected:root.overview;height:32px;width:72px;}
+            if root.view==4: Key {label:"安装图";cmd:"map-mode";arg:0;selected:!root.overview;height:32px;width:72px;}
             if root.view < 2: Key {label:root.sort; width:106px; style:1; cmd:"sort"; height:33px;}
             if root.view < 2: Key {width:86px; label:root.grid ? "列表视图" : "卡片视图"; style:1; cmd:"layout"; height:33px;}
         }
@@ -274,57 +504,61 @@ export component AppWindow inherits Window {
         }
         if root.view == 4: Rectangle {
             background:P.side; border-radius:12px; border-width:1px; border-color:P.line;
-            vertical-stretch:1;
-            property <color> blue: P.light ? #1476b8 : #66bffd;
-            HorizontalLayout {x:16px; y:0px; width:parent.width - 32px; height:50px; spacing:15px;
-                T {text:"┄┄  软链接"; color:P.light ? #1476b8 : #66bffd;}
-                T {text:"━━  实体路径"; color:P.accent;}
-                T {text:"能力按名称与说明推断"; color:P.muted;horizontal-stretch:1;}
-                Key {label:"能力分布";cmd:"capabilities";y:9px;style:1; width:90px;height:32px;}
-                Key {label:"清除筛选";cmd:"view";arg:4; width:90px;height:32px;y:9px;}
-            }
-            Rectangle {y:49px;height:1px;background:P.line;}
-            T {x:20px;y:55px;height:32px;text:"01   AGENT / 入口";font-family:P.mono;color:P.muted;}
-            T {x:parent.width * 0.36;y:55px;height:32px;text:"02   技能 / 能力";font-family:P.mono;color:P.muted;}
-            T {x:parent.width * 0.75;y:55px;height:32px;text:"03   实体目录";font-family:P.mono;color:P.muted;}
-            area := Rectangle {
-                x:18px; y:88px; width:parent.width - 36px;height:parent.height - 102px;
-                Image {source:root.network;image-fit:fill;width:parent.width;height:parent.height;}
-                if root.nodes.length == 0: T {text:"没有匹配的技能 · 可添加其他技能目录";horizontal-alignment:center;color:P.muted;}
-                for n in root.nodes: Rectangle {
-                    x:area.width * (n.col == 0 ? 0 : n.col == 1 ? 0.35 : 0.75);
-                    width:area.width * (n.col == 0 ? 0.21 : n.col == 1 ? 0.28 : 0.25);
-                    height:min(62px,area.height / 7 - 4px);
-                    y:area.height * n.pos - self.height / 2;
-                    border-width:1px; border-radius:9px;
-                    border-color: hover.has-hover ? P.accent : n.col == 2 ? P.accent.darker(23%) : P.line;
-                    background:hover.has-hover ? P.hi : n.col == 2 ? P.sel : P.card;
-                    T {x:11px;y:1px; width:parent.width - 22px;height:parent.height * 0.54;text:n.title; font-family:P.mono;font-weight:650; color:n.col == 2 ? P.accent : P.fg;}
-                    T {x:11px;y:parent.height * 0.48; height:parent.height * 0.46;width:parent.width - 18px; text:n.subtitle;font-size:11px; color:P.muted;}
-                    hover := TouchArea {mouse-cursor:pointer;clicked=>{P.act(n.col == 0 ? "agent" : n.col == 1 ? "map-node" : "map-repo",n.id);}}
+            vertical-stretch:1;clip:true;
+            Rectangle { visible:root.focus-id<0;
+                HorizontalLayout {x:14px; y:0px; width:parent.width - 28px; height:49px; spacing:14px;
+                    T {text:root.overview && root.width>1160px && root.map-scope=="全部来源" ? root.metrics[0]+"  ·  "+root.metrics[2] : root.map-scope; font-weight:650; horizontal-stretch:1; color:P.fg;}
+                    if root.overview: T {text:"◆  来源 / 目录";color:P.warn;font-size:12px;}
+                    if root.overview: T {text:"━  存储";color:P.warn;font-size:12px;}
+                    if root.overview: T {text:"●  技能";color:P.accent;font-size:12px;}
+                    T {text:"┄┄  软链接"; color:P.light ? #1476b8 : #66bffd;font-size:12px;}
+                    T {text:root.overview ? "━━  直接安装" : "━━  实体路径"; color:P.accent;font-size:12px;}
+                    T {text:root.overview ? "→  引用" : "▌ 技能间有引用";color:P.light ? #7046b7 : #c3a1ff;font-size:12px;}
+                    Key {label:"能力分布";cmd:"capabilities";y:9px;style:1; width:88px;height:31px;}
+                    Key {label:"清除筛选";cmd:"view";arg:4; width:88px;height:31px;style:1;y:9px;}
                 }
+                Rectangle {y:49px;height:1px;background:P.line;}
+                if root.overview && !root.map-empty: Atlas {
+                    y:50px; height:parent.height - 50px;
+                    chart:root.atlas-image;overlay:root.atlas-overlay;labels:root.atlas-labels;
+                    skill:root.atlas-skill;summary:root.atlas-caption;
+                    peers:root.atlas-peers;zoom:root.atlas-zoom;hint:root.atlas-hint;matches:root.atlas-matches;
+                }
+                if !root.overview: Rectangle {
+                T {x:16px;y:50px;height:36px;text:"01   " + root.metrics[0];font-family:P.mono;color:P.muted;font-size:12px;}
+                T {x:parent.width * 0.35;y:50px;height:36px;text:"02   " + root.metrics[1] + "   ·   点击展开";font-family:P.mono;color:P.muted;font-size:12px;}
+                T {x:parent.width * 0.75;y:50px;height:36px;text:"03   " + root.metrics[2];font-family:P.mono;color:P.muted;font-size:12px;}
+                flow := ListView {
+                    y:86px; height:parent.height - 97px; width:parent.width - 4px;
+                    in property<int> version: root.reset-epoch;
+                    changed version => {self.content-y=0px;}
+                    for band-data in root.bands: FlowBand {band:band-data;}
+                }
+                }
+                if root.map-empty: T {text:"没有匹配的技能 · 请清除筛选或添加技能目录";horizontal-alignment:center;color:P.muted;}
             }
+            if root.focus-id >= 0: Inspector {background:P.side;refs:root.map-refs;peers:root.map-peers;hub:root.map-center;path:root.map-scope;epoch:root.detail-epoch;}
         }
-        scroller := ScrollView {
-            visible: root.view != 4; max-height: root.view == 4 ? 0px : 10000px;
+        if root.view!=4: ScrollView {
+            in property<int> version:root.reset-epoch;
+            changed version => {self.content-y=0px;}
             vertical-stretch: 1;
-            in property <int> cols: root.grid && root.view < 2 ? (root.width >= 1240px ? 3 : 2) : 1;
-            in property <length> step: self.cols > 1 ? 158px : 62px;
+
             content-width: self.visible-width;
-            content-height: max(self.visible-height,ceil(root.items.length / self.cols) * self.step);
-            if root.items.length == 0: T {text:root.view == 3 ? "回收站为空" : "没有符合条件的记录"; color:P.muted; width:scroller.visible-width; height:130px; horizontal-alignment:center;}
+            content-height: max(self.visible-height,ceil(root.items.length / root.list-cols) * root.list-step);
+            if root.items.length == 0: T {text:root.view == 3 ? "回收站为空" : "没有符合条件的记录"; color:P.muted; width:parent.width; height:130px; horizontal-alignment:center;}
             for item[i] in root.items: Skill {
-                skill:item; compact:root.view >= 2; grid:scroller.cols > 1;
-                x: mod(i,scroller.cols) * (self.width + 10px);
-                y: floor(i / scroller.cols) * scroller.step;
-                width: (scroller.visible-width + 10px) / scroller.cols - 10px;
+                skill:item; compact:root.view >= 2; grid:root.list-cols > 1;
+                x: mod(i,root.list-cols) * (self.width + 10px);
+                y: floor(i / root.list-cols) * root.list-step;
+                width: (parent.width + 10px) / root.list-cols - 10px;
             }
         }
         HorizontalLayout {height:44px; padding-top:8px; padding-bottom:8px; spacing:8px;
             T {text:root.status; font-size:12px; color:P.muted; horizontal-stretch:1;}
-            Key {label:"‹"; size:20px; style:1; cmd:"page"; arg:-1; height:28px; width:31px;}
+            if root.view!=4: Key {label:"‹"; size:20px; style:1; cmd:"page"; arg:-1; height:28px; width:31px;}
             T {text:root.page-info; font-family:P.mono; color:P.muted; font-size:12px;}
-            Key {label:"›"; size:20px; style:1; cmd:"page"; arg:1; height:28px; width:31px;}
+            if root.view!=4: Key {label:"›"; size:20px; style:1; cmd:"page"; arg:1; height:28px; width:31px;}
         }
     }
 

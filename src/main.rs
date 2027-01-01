@@ -1,8 +1,10 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod art;
+mod atlas;
 mod display;
 mod native;
+mod relations;
 mod topology;
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Local};
@@ -85,7 +87,9 @@ struct Desktop {
     cat: Catalog,
     tags: Vec<&'static str>,
     links: HashSet<PathBuf>,
-    scan_ms: u128,
+    overview: bool,
+    map: topology::MapState,
+    relations: relations::Relations,
     history: Vec<manage::Backup>,
     stats: HashMap<PathBuf, usage::Stat>,
     upgrades: HashMap<usize, PathBuf>,
@@ -151,6 +155,9 @@ impl Desktop {
         let folder = test_home
             .unwrap_or_else(|| dirs::data_local_dir().unwrap_or_else(|| home.clone()))
             .join("SkillDeck");
+        Self::load_at(home, folder)
+    }
+    fn load_at(home: PathBuf, folder: PathBuf) -> Result<Self> {
         fs::create_dir_all(&folder)?;
         let db_file = folder.join("skilldeck.sqlite3");
         let db = connect(&db_file)?;
@@ -170,7 +177,9 @@ impl Desktop {
             cat: Default::default(),
             tags: vec![],
             links: HashSet::new(),
-            scan_ms: 0,
+            overview: false,
+            map: Default::default(),
+            relations: Default::default(),
             history: vec![],
             stats: HashMap::new(),
             upgrades: HashMap::new(),
@@ -210,7 +219,6 @@ impl Desktop {
         Ok(())
     }
     fn scan(&mut self) -> Result<()> {
-        let timer = std::time::Instant::now();
         let active = self
             .agent
             .and_then(|i| self.cat.sources.get(i))
@@ -218,7 +226,8 @@ impl Desktop {
         self.cat = catalog::scan(&self.home, &self.prefs.extras);
         self.links = link_index(&self.cat, &self.home);
         self.tags = topology::index(&self.cat);
-        self.scan_ms = timer.elapsed().as_millis();
+        self.relations = relations::index(&self.cat);
+        self.map = Default::default();
         self.agent = self
             .cat
             .sources
@@ -274,6 +283,7 @@ impl Desktop {
             .unwrap_or_else(|_| p.display().to_string())
     }
     fn reset(&mut self, ui: &AppWindow) {
+        self.map = Default::default();
         self.tab = 0;
         self.page = 0;
         ui.set_query("".into());
@@ -432,8 +442,14 @@ impl Desktop {
         let e = &self.cat.entries[self.selected];
         let (idx, path) = &e.refs[n];
         let link = is_link(path);
+        let through_alias = path
+            .ancestors()
+            .skip(2)
+            .take_while(|p| *p != self.home && p.components().count() > 2)
+            .any(Path::is_symlink);
         let mut opts = vec![choice("在文件管理器中显示", "show", n as i32, 1)];
         if self.cat.sources[*idx].name.starts_with("Codex 插件")
+            || self.cat.sources[*idx].name.starts_with("Claude 插件")
             || self.cat.sources[*idx].name == "Codex 内置"
             || self.cat.sources[*idx].name.starts_with("本地仓库 ·")
         {
@@ -448,7 +464,7 @@ impl Desktop {
             );
             return;
         }
-        if !link && self.links.contains(path) {
+        if through_alias || (!link && self.links.contains(path)) {
             dialog(
                 ui,
                 "上级目录为软链接",
@@ -580,6 +596,9 @@ impl Desktop {
                 return Ok(());
             }
             "view" => {
+                if n == 4 && self.view != View::Map {
+                    self.overview = true;
+                }
                 self.view = match n {
                     1 => View::Analysis,
                     2 => View::Sources,
@@ -603,12 +622,19 @@ impl Desktop {
                     return Ok(());
                 }
                 self.agent = Some(n);
+                self.overview = false;
                 if self.view != View::Map {
                     self.view = View::Library;
                 }
                 self.reset(ui);
             }
-            "clear" => self.reset(ui),
+            "clear" if self.view != View::Map => self.reset(ui),
+            "clear" => {
+                self.map.trail.clear();
+                ui.set_query("".into());
+                self.page = 0;
+                ui.invoke_reset_scroll();
+            }
             "settings" => {
                 self.settings(ui);
                 return Ok(());
@@ -678,6 +704,7 @@ impl Desktop {
             }
             "scan" => {
                 self.scan()?;
+                ui.invoke_reset_scroll();
                 self.import(ui);
                 if !self.cat.warnings.is_empty() {
                     dialog(
@@ -700,7 +727,7 @@ impl Desktop {
                 };
             }
             "add" | "bind" => {
-                if let Some(path) = pick("选择包含各技能子目录的文件夹") {
+                if let Some(path) = pick("选择技能、技能库或含技能的项目文件夹") {
                     ensure!(
                         !self.cat.sources.iter().any(|s| s.dir == path),
                         "该目录已在清单内"
@@ -767,6 +794,7 @@ impl Desktop {
                 ui.invoke_reset_scroll();
             }
             "tab" => {
+                self.map.trail.clear();
                 self.tab = n;
                 self.page = 0;
                 ui.invoke_reset_scroll();
@@ -871,7 +899,13 @@ impl Desktop {
             "capabilities" => {
                 let mut counts = std::collections::BTreeMap::new();
                 for (i, e) in self.cat.entries.iter().enumerate() {
-                    if self.agent.is_none_or(|a| e.refs.iter().any(|r| r.0 == a)) {
+                    if self.agent.is_none_or(|a| e.refs.iter().any(|r| r.0 == a))
+                        && self
+                            .map
+                            .directory
+                            .as_deref()
+                            .is_none_or(|root| topology::repo(e) == root)
+                    {
                         *counts.entry(self.tags[i]).or_insert(0) += 1;
                     }
                 }
@@ -896,21 +930,81 @@ impl Desktop {
             }
             "tag" => {
                 close(ui);
-                self.reset(ui);
+                self.tab = 0;
+                ui.invoke_reset_scroll();
                 ui.set_query(self.tags[n].into());
             }
-            "map-focus" => {
+            "map-mode" => {
+                self.overview = n == 1;
+                ui.invoke_reset_scroll();
+            }
+            "map-focus" | "map-visit" => {
                 close(ui);
-                self.view = View::Map;
-                self.agent = None;
-                self.reset(ui);
-                ui.set_query(
-                    self.cat.entries[n]
-                        .path
-                        .to_string_lossy()
-                        .to_string()
-                        .into(),
+                if self.view != View::Map {
+                    self.view = View::Map;
+                    self.agent = None;
+                    self.reset(ui);
+                }
+                if let Some(pos) = self.map.trail.iter().position(|i| *i == n) {
+                    self.map.trail.truncate(pos + 1);
+                } else {
+                    self.map.trail.push(n);
+                }
+                ui.invoke_reset_inspector();
+            }
+            "map-back" => {
+                self.map.trail.pop();
+                ui.invoke_reset_inspector();
+            }
+            "map-list" => {
+                self.map.trail.clear();
+            }
+            "map-group" => {
+                let ops = self.map.groups[n]
+                    .iter()
+                    .map(|&a| {
+                        let s = &self.cat.sources[a];
+                        choice(
+                            format!("{}   ·   {}", s.name, self.path_label(&s.dir)),
+                            "agent",
+                            a as i32,
+                            1,
+                        )
+                    })
+                    .collect();
+                dialog(
+                    ui,
+                    "来源组",
+                    "下列来源在此处连接到相同的技能。点击来源可查看该来源的全部技能。",
+                    ops,
                 );
+                return Ok(());
+            }
+            "map-location" => {
+                let &id = self.map.trail.last().context("请选择技能")?;
+                let e = &self.cat.entries[id];
+                let (a, path) = &e.refs[n];
+                let mut text = format!("安装入口\n{}\n", self.path_label(path));
+                for p in path.ancestors().take_while(|p| *p != self.home) {
+                    if let Ok(target) = fs::read_link(p) {
+                        text.push_str(&format!(
+                            "\n软链接\n{}  →  {}\n",
+                            self.path_label(p),
+                            target.display()
+                        ));
+                    }
+                }
+                text.push_str(&format!("\n实体文件\n{}", self.path_label(&e.path)));
+                dialog(
+                    ui,
+                    &self.cat.sources[*a].name,
+                    text,
+                    vec![
+                        choice("筛选这个来源", "agent", *a as i32, 1),
+                        choice("定位实体目录", "map-open", id as i32, 2),
+                    ],
+                );
+                return Ok(());
             }
             "map-node" => {
                 let e = &self.cat.entries[n];
@@ -967,12 +1061,7 @@ impl Desktop {
                 close(ui);
                 self.agent = None;
                 self.reset(ui);
-                ui.set_query(
-                    topology::repo(&self.cat.entries[n])
-                        .to_string_lossy()
-                        .to_string()
-                        .into(),
-                );
+                self.map.directory = Some(topology::repo(&self.cat.entries[n]).to_owned());
             }
             "detail" => return self.details(ui, n),
             "star" | "fav" => {
@@ -1052,7 +1141,12 @@ fn link_index(cat: &Catalog, home: &Path) -> HashSet<PathBuf> {
     cat.entries
         .iter()
         .flat_map(|e| &e.refs)
-        .filter(|(a, p)| inherited[*a] || is_link(p))
+        .filter(|(a, p)| {
+            inherited[*a]
+                || p.ancestors()
+                    .take_while(|dir| *dir != cat.sources[*a].dir)
+                    .any(Path::is_symlink)
+        })
         .map(|(_, p)| p.clone())
         .collect()
 }
@@ -1066,7 +1160,12 @@ fn main() -> Result<()> {
         let cat = catalog::scan(&home, &[]);
         let links = link_index(&cat, &home);
         let tags = topology::index(&cat);
+        let relations = relations::index(&cat);
         let ms = timer.elapsed().as_millis();
+        println!(
+            "{} static references",
+            relations.outgoing.iter().map(Vec::len).sum::<usize>()
+        );
         for s in &cat.sources {
             if s.count > 0 {
                 println!("{}\t{}", s.name, s.count)
@@ -1122,6 +1221,10 @@ fn main() -> Result<()> {
             let Ok(mut s) = shared.try_borrow_mut() else {
                 return;
             };
+            if let Some(action) = cmd.strip_prefix("atlas-") {
+                s.navigate(&ui, action, 0.5, 0.5, arg as f32);
+                return;
+            }
             if let Err(e) = s.act(&ui, cmd.as_str(), arg) {
                 dialog(
                     &ui,
@@ -1135,17 +1238,56 @@ fn main() -> Result<()> {
     });
     let weak = ui.as_weak();
     let shared = state.clone();
+    ui.global::<P>().on_navigate(move |action, x, y, amount| {
+        if let Some(ui) = weak.upgrade() {
+            if let Ok(mut d) = shared.try_borrow_mut() {
+                d.navigate(&ui, action.as_str(), x, y, amount);
+            }
+        }
+    });
+    let weak = ui.as_weak();
+    let shared = state.clone();
     ui.on_search(move |_| {
         if let Some(ui) = weak.upgrade() {
             if let Ok(mut s) = shared.try_borrow_mut() {
                 s.page = 0;
+                s.map.trail.clear();
                 ui.invoke_reset_scroll();
                 s.render(&ui)
             }
         }
     });
     if std::env::args().any(|a| a == "--map") {
-        state.borrow_mut().view = View::Map;
+        let mut d = state.borrow_mut();
+        d.view = View::Map;
+        d.overview = std::env::args().any(|a| a == "--atlas")
+            || !std::env::args().any(|a| a.starts_with("--source=") || a == "--flow");
+        for arg in std::env::args() {
+            if let Some(name) = arg.strip_prefix("--locate=") {
+                d.overview = true;
+                ui.set_query(name.into());
+            }
+            if let Some(name) = arg.strip_prefix("--source=") {
+                d.agent = Some(
+                    d.cat
+                        .sources
+                        .iter()
+                        .position(|s| s.name == name)
+                        .context("未找到来源")?,
+                );
+            }
+            if let Some(name) = arg.strip_prefix("--skill=") {
+                let id = d
+                    .cat
+                    .entries
+                    .iter()
+                    .position(|e| {
+                        e.name == name && d.agent.is_none_or(|a| e.refs.iter().any(|r| r.0 == a))
+                    })
+                    .context("未找到技能")?;
+                d.map.trail.push(id);
+            }
+        }
     }
     state.borrow_mut().render(&ui);
     if let Some(output) = std::env::var_os("SKILLDECK_PREVIEW") {
