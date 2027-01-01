@@ -1,0 +1,5 @@
+582d38eea69a0f142a25b6ea7a7fb4249662f4277de8164501bf269e9750615e  SkillDeck-0.4.1-Windows-x64.zip
+ee300a717b98706a53733abf591b6a36ec343f5cf9bcc8b02494e79ab7a80a58  SkillDeck-0.4.1-macOS-Apple-Silicon-arm64.dmg
+c7e841b3c578c4d742d7026e304bca1a641b50d59430f70726bf5e40e1fc752d  SkillDeck-0.4.1-macOS-Apple-Silicon-arm64.zip
+a031c67ffe8d7962a375e19b0abe400859270671770c64d83ec400fcb9724b16  SkillDeck-0.4.1-macOS-Intel-x64.dmg
+565f0ea041e609f7b42220f00d353a4409acb756f93ead0b7de8eb0e276d69f6  SkillDeck-0.4.1-macOS-Intel-x64.zip
