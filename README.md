@@ -28,6 +28,15 @@
 - 在「设置与数据」选择本地更新库。更新库与安装目录分开存放，保持相同的技能子目录名。两个 `SKILL.md` 文件都需在开头的 `---` 区块内声明数字版本（如 `version: 1.2.3`）。其他版本可手动更新。
 - 「回收站」保留更新前的版本和已移除技能。还原不会覆盖现有文件。要回退版本，请先将当前版本移入回收站，再还原旧版。
 
+## 更新 SkillDeck
+
+打开「设置与数据」，选择「检查 SkillDeck 更新」。也可以用 `skilldeck --updates` 直接打开更新面板，或用 `skilldeck --version` 查看版本号。这里更新的是桌面应用，技能文件仍由本地更新库管理。
+
+- 检查使用 [GitHub 最新正式版](https://github.com/xue-chao/SkillDeck/releases/latest)，跳过草稿、预发布和低版本。可选的自动检查默认关闭，开启后应用运行期间每 24 小时最多自动检查一次。有新版时侧栏显示提示，不会自动下载或重启。
+- 手动下载会在浏览器中打开匹配当前运行架构的安装包。Mac 退出应用后从 DMG 拖入「应用程序」。Windows 退出后完整解压 ZIP。切换架构请到发布页自行选包。
+- 已内置发布公钥的正式构建遇到适用的签名更新时，可选「下载并验证新版」，通过验证后再选「升级并重启」。下载时可取消。若新版未能启动，升级器会尝试恢复原应用。请先关闭其他实例。只读卷、非标准安装位置和未配置公钥的构建请手动升级。
+- v0.3.1 和更早版本需先手动安装带升级功能的版本。构建及签名见 [发布指南](docs/releasing.md)。
+
 ## 本地构建
 
 安装稳定版 Rust 与系统构建工具。macOS 需 Xcode Command Line Tools，Windows 使用 MSVC 工具链和 Windows SDK，请从 Developer PowerShell 构建，确保 rc.exe 在 PATH 中或设置 RC 指向它，Linux 需原生窗口、图形及字体库。不同系统请参照 [Slint 平台依赖](https://docs.slint.dev/latest/docs/slint/guide/platforms/desktop/)。
@@ -43,4 +52,4 @@ macOS 在 `cargo build --release --locked` 后运行 `bash scripts/bundle-macos.
 
 `skilldeck --scan` 输出目录统计。显式执行 `skilldeck --sync` 会启用统计并导入本机日志。默认数据库在系统本地应用数据目录下的 `SkillDeck/skilldeck.sqlite3`。可用 `SKILLDECK_HOME` 指定隔离的测试主目录，同时重定向扫描、日志读取和数据库。
 
-应用不依赖外部服务。文件操作的备份位于原目录旁的隐藏路径 `.skilldeck-backup-*`，请保留这些备份和数据库。来源目录存在只说明发现了对应文件夹，不代表已安装对应软件。
+技能管理和统计可离线使用。检查更新时应用访问 GitHub 的公开 Release 接口，下载时访问 GitHub 发布文件服务。请求包含应用版本，不附带技能、目录或使用记录。文件操作的备份位于原目录旁的隐藏路径 `.skilldeck-backup-*`，请保留这些备份和数据库。来源目录存在只说明发现了对应文件夹，不代表已安装对应软件。

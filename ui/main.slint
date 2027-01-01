@@ -405,6 +405,9 @@ export component AppWindow inherits Window {
     in property <string> graph-caption;
     in-out property <string> query;
     in property <string> dialog;
+    in property <string> update-badge;
+    in property <int> update-progress: -1;
+    in property <length> dialog-height: 650px;
     in property <string> body;
     in property <image> chart;
     in property <[Action]> actions;
@@ -431,7 +434,12 @@ export component AppWindow inherits Window {
                     SideRow {info:a; active:root.agent == a.id; y:parent.height - self.height;}
                 }
             }
-            Key {label:"设置与数据"; align-start:true; cmd:"settings"; height:34px;}
+            HorizontalLayout {height:34px; spacing:4px;
+                Key {label:"设置与数据"; align-start:true; cmd:"settings"; horizontal-stretch:1;}
+                if root.update-badge != "": Key {
+                    label:root.update-badge; cmd:"app-open"; width:64px; size:12px; marked:true; selected:true;
+                }
+            }
             HorizontalLayout {height: 32px; spacing: 5px;
                 Key {label: "深色"; cmd:"theme"; arg:0; selected: !root.light; }
                 Key {label: "浅色"; cmd:"theme"; arg:1; selected: root.light;}
@@ -566,7 +574,7 @@ export component AppWindow inherits Window {
         background: #05070b8c;
         TouchArea { clicked => { P.act("close",-1); } }
         Rectangle {
-            width: 510px; height: min(650px, root.height - 72px); background:P.card;
+            width: 510px; height: min(root.dialog-height, root.height - 72px); background:P.card;
             border-radius: 15px; border-width:1px; border-color:P.line;
             TouchArea { }
             VerticalLayout {padding:24px; spacing:12px;
@@ -578,6 +586,10 @@ export component AppWindow inherits Window {
                     content-width: self.visible-width;
                     VerticalLayout {spacing:10px; padding-right:8px; alignment: start;
                         Text {text:root.body; color:P.muted; font-size:14px; wrap:word-wrap; }
+                        if root.update-progress >= 0: Rectangle {
+                            height: 6px; background: P.line; border-radius: 3px;
+                            Rectangle {x:0; height: parent.height; width: parent.width * root.update-progress / 100; background: P.accent; border-radius: 3px;}
+                        }
                         if root.chart.width > 0: Image { source:root.chart; height:82px; image-fit:fill; }
                         for a in root.actions: Key {label:a.label; height:40px; style:a.style; align-start:true; cmd:a.cmd; arg:a.id;}
                     }

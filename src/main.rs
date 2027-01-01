@@ -1,5 +1,6 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod app_update;
 mod art;
 mod atlas;
 mod display;
@@ -42,6 +43,8 @@ fn button(label: &str, cmd: &str) -> Action {
 }
 fn dialog(ui: &AppWindow, title: &str, body: impl Into<SharedString>, actions: Vec<Action>) {
     ui.set_chart(Image::default());
+    ui.set_update_progress(-1);
+    ui.set_dialog_height(650.0);
     ui.set_dialog(title.into());
     ui.set_body(body.into());
     ui.set_actions(model(actions));
@@ -64,6 +67,7 @@ struct Settings {
     extras: Vec<(String, PathBuf)>,
     favorites: HashSet<PathBuf>,
     updates: Option<PathBuf>,
+    app_update: app_update::Preferences,
 }
 #[derive(Default, PartialEq, Copy, Clone)]
 enum View {
@@ -103,6 +107,7 @@ struct Desktop {
     selected: usize,
     pending: Option<Change>,
     status: String,
+    updater: app_update::Updater,
     importing: bool,
     result: Option<std::sync::mpsc::Receiver<Result<Vec<String>>>>,
 }
@@ -193,6 +198,7 @@ impl Desktop {
             selected: 0,
             pending: None,
             status: String::new(),
+            updater: Default::default(),
             importing: false,
             result: None,
         };
@@ -291,6 +297,14 @@ impl Desktop {
     }
     fn settings(&self, ui: &AppWindow) {
         let mut opts = vec![
+            button(
+                if !ui.get_update_badge().is_empty() {
+                    "查看 SkillDeck 更新"
+                } else {
+                    "检查 SkillDeck 更新"
+                },
+                "app-open",
+            ),
             button(
                 if self.prefs.enabled {
                     "暂停使用统计"
@@ -1151,6 +1165,13 @@ fn link_index(cat: &Catalog, home: &Path) -> HashSet<PathBuf> {
         .collect()
 }
 fn main() -> Result<()> {
+    if std::env::args_os().nth(1).as_deref() == Some("--version".as_ref()) {
+        println!("SkillDeck {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    if app_update::install::handle_startup()? {
+        return Ok(());
+    }
     if std::env::args().any(|s| s == "--scan") {
         let home = std::env::var_os("SKILLDECK_HOME")
             .map(PathBuf::from)
@@ -1221,6 +1242,24 @@ fn main() -> Result<()> {
             let Ok(mut s) = shared.try_borrow_mut() else {
                 return;
             };
+            if s.updater.installing() && cmd != "app-event" {
+                return;
+            }
+            if cmd.starts_with("app-") {
+                if let Err(e) = s.update_action(&ui, cmd.as_str()) {
+                    if cmd == "app-event" && ui.get_dialog() != app_update::TITLE {
+                        eprintln!("{e:#}");
+                    } else {
+                        dialog(
+                            &ui,
+                            "无法完成更新操作",
+                            format!("{e:#}"),
+                            vec![button("返回", "app-open")],
+                        );
+                    }
+                }
+                return;
+            }
             if let Some(action) = cmd.strip_prefix("atlas-") {
                 s.navigate(&ui, action, 0.5, 0.5, arg as f32);
                 return;
@@ -1290,6 +1329,19 @@ fn main() -> Result<()> {
         }
     }
     state.borrow_mut().render(&ui);
+    state.borrow().refresh_update_badge(&ui);
+    if std::env::args().any(|a| a == "--updates") {
+        state.borrow().show_update(&ui);
+    }
+    let shared = state.clone();
+    ui.window().on_close_requested(move || {
+        if shared.try_borrow().is_ok_and(|s| s.updater.installing()) {
+            slint::CloseRequestResponse::KeepWindowShown
+        } else {
+            slint::CloseRequestResponse::HideWindow
+        }
+    });
+    let timer = slint::Timer::default();
     if let Some(output) = std::env::var_os("SKILLDECK_PREVIEW") {
         let weak = ui.as_weak();
         slint::Timer::single_shot(Duration::from_millis(850), move || {
@@ -1311,6 +1363,39 @@ fn main() -> Result<()> {
                 if let Err(e) = save() {
                     eprintln!("{e:#}");
                 }
+                let _ = ui.hide();
+            }
+        });
+    } else {
+        if let Some(notice) = app_update::install::take_notice() {
+            dialog(
+                &ui,
+                "SkillDeck 软件更新结果",
+                notice,
+                vec![button("关闭", "close")],
+            );
+        }
+        let weak = ui.as_weak();
+        let tick = move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.global::<P>().invoke_act("app-tick".into(), -1);
+            }
+        };
+        slint::Timer::single_shot(Duration::from_secs(3), tick.clone());
+        timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_secs(15 * 60),
+            tick,
+        );
+    }
+    if app_update::install::awaiting_confirmation() {
+        // A visible, renderable window is the handoff point for the old helper.
+        let weak = ui.as_weak();
+        slint::Timer::single_shot(Duration::from_millis(450), move || {
+            if let Some(ui) = weak.upgrade()
+                && (ui.window().take_snapshot().is_err()
+                    || app_update::install::confirm_startup().is_err())
+            {
                 let _ = ui.hide();
             }
         });
